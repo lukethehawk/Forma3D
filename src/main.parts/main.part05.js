@@ -29,8 +29,7 @@
     setStatus(`Foro creato: diametro ${diameter.toFixed(2)} mm, profondita ${depth.toFixed(2)} mm.`);
   } catch (error) {
     console.error(`Errore foratura: ${error?.stack ?? error}`);
-    const previous = popUndoSnapshotForRollback();
-    if (previous) setModelGeometry(previous, false);
+    rollbackEdit();
     updateHistoryButtons();
     const detail = error instanceof Error ? ` (${error.message})` : '';
     setStatus(`Non riesco a forare questa mesh: potrebbe non essere un solido chiuso.${detail}`);
@@ -48,6 +47,7 @@ async function openStl(file) {
     geometry.translate(-center.x, -center.y, -box.min.z);
     currentFileName = file.name;
     sourceStlName = file.name;
+    objectNames = [];
     currentModelInfo = modelComplexityInfo(file, geometry);
     clearUndoRedoHistory();
     setModelGeometry(geometry, false);
@@ -917,8 +917,8 @@ ui.measureValue.addEventListener('keydown', (event) => {
     setStatus('Lunghezza manuale annullata.');
   }
 });
-ui.undo.addEventListener('click', () => restoreFrom(undoStack, redoStack));
-ui.redo.addEventListener('click', () => restoreFrom(redoStack, undoStack));
+ui.undo.addEventListener('click', () => restoreFrom(undoStack));
+ui.redo.addEventListener('click', () => restoreFrom(redoStack));
 
 canvas.addEventListener('pointerdown', (event) => {
   if (appBusy) return;
@@ -1008,12 +1008,12 @@ window.addEventListener('keydown', (event) => {
   if (handleDeleteKey(event)) return;
   if (event.ctrlKey && event.key.toLowerCase() === 'z') {
     event.preventDefault();
-    restoreFrom(event.shiftKey ? redoStack : undoStack, event.shiftKey ? undoStack : redoStack);
+    restoreFrom(event.shiftKey ? redoStack : undoStack);
     return;
   }
   if (event.ctrlKey && event.key.toLowerCase() === 'y') {
     event.preventDefault();
-    restoreFrom(redoStack, undoStack);
+    restoreFrom(redoStack);
     return;
   }
   const shortcuts = {

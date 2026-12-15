@@ -27,6 +27,20 @@
 
 ## English
 
+### 0.2.0 - Geometry and history
+
+- Booleans use constrained triangulation. Plane cuts preserve multiple holes;
+  middle Shorten joins overlapping sections without an internal partition and
+  caps only exposed material. It does not bridge empty space between disjoint
+  sections. If the result has open or non-manifold edges, Shorten and capped
+  Split reject it. Uncheck `Cap cut surfaces` for an intentionally open Split.
+- Repair respects the winding of nested cavities. When body analysis is
+  available, a closed inward-facing shell is selected with its enclosing body.
+- Planar selection follows shared edges, allowing 0.005 mm of plane noise
+  without increasing the vertex welding tolerance.
+- Undo/redo restores body names, file metadata, guides and empty scenes as
+  part of mesh edits. Opening a new STL starts a fresh history and name list.
+
 Forma3D is an STL editor for small 3D-printing model edits. It runs locally as
 an Electron app and also as a GitHub Pages web app. Files are handled in the
 browser/app: the workflow is designed around direct mesh editing, not uploading
@@ -300,6 +314,21 @@ usually handle them, but this is not always the same as a perfect CSG union.
 <a id="italiano"></a>
 
 ## Italiano
+
+### 0.2.0 - Geometria e cronologia
+
+- Le booleane usano la triangolazione vincolata. I tagli conservano anche
+  piu fori nella stessa sezione. Accorcia unisce le zone sovrapposte senza
+  pareti interne e chiude solo quelle esposte. Non crea ponti tra parti
+  distanti. Accorcia e Separa con chiusura rifiutano risultati con bordi
+  aperti o non-manifold. Per un taglio aperto in Separa, disattiva
+  `Chiudi superfici tagliate`.
+- Ripara mesh rispetta le cavita annidate. Quando l'analisi dei corpi e'
+  disponibile, la selezione del corpo include il guscio interno invertito.
+- La selezione delle facce segue gli spigoli condivisi e accetta scarti dal
+  piano fino a 0,005 mm senza aumentare la tolleranza di saldatura.
+- Annulla/Rifai ripristina anche nomi, dati del file, guide e scena vuota
+  durante le modifiche alla mesh. Un nuovo STL azzera cronologia e nomi.
 
 Forma3D e' un editor STL per piccole modifiche a modelli destinati alla stampa
 3D. Funziona come app desktop Electron e anche come app web su GitHub Pages. I
