@@ -130,7 +130,9 @@ function applyPrimitiveGeometry(geometry, operation, successMessage, historyActi
   }
 
   if (!model) {
+    snapshot(historyAction ?? { title: t('Modifica'), detail: successMessage });
     setModelGeometry(geometry, false);
+    updateHistoryButtons();
     fitView();
     setStatus(successMessage);
     return;
@@ -148,8 +150,7 @@ function applyPrimitiveGeometry(geometry, operation, successMessage, historyActi
     setStatus(successMessage);
   } catch (error) {
     console.error(`Errore booleana: ${error?.stack ?? error}`);
-    const previous = popUndoSnapshotForRollback();
-    if (previous) setModelGeometry(previous, false, { preserveSketch: true });
+    rollbackEdit();
     updateHistoryButtons();
     setStatus('Operazione booleana non riuscita: prova con un solido chiuso o una posizione leggermente diversa.');
   } finally {
@@ -159,7 +160,9 @@ function applyPrimitiveGeometry(geometry, operation, successMessage, historyActi
 
 function appendGeometryToModel(geometry, successMessage, pendingMessage = 'Applicazione geometria in corso...', historyAction = null) {
   if (!model) {
+    snapshot(historyAction ?? { title: t('Modifica'), detail: successMessage });
     setModelGeometry(geometry, false);
+    updateHistoryButtons();
     fitView();
     setStatus(successMessage);
     return true;
@@ -179,8 +182,7 @@ function appendGeometryToModel(geometry, successMessage, pendingMessage = 'Appli
     return true;
   } catch (error) {
     console.error(`Errore unione testo: ${error?.stack ?? error}`);
-    const previous = popUndoSnapshotForRollback();
-    if (previous) setModelGeometry(previous, false, { preserveSketch: true });
+    rollbackEdit();
     updateHistoryButtons();
     setStatus('Non riesco ad applicare il testo: prova a ridurre profondita o lunghezza.');
     return false;
@@ -1116,6 +1118,21 @@ function drawShortenPreview() {
     : t('Accorcia: il taglio tocca un bordo, quindi mantiene il lato opposto e richiude la sezione.');
 }
 
+function closedCutGeometry(result) {
+  if (!result?.geometry) return null;
+  try {
+    const repaired = repairMeshGeometry(result.geometry, { planarize: false, preserveWinding: true });
+    if (!repaired) return null;
+    if (repaired.report.boundaryEdges || repaired.report.nonManifoldEdges) {
+      repaired.geometry.dispose();
+      return null;
+    }
+    return repaired.geometry;
+  } finally {
+    result.geometry.dispose();
+  }
+}
+
 async function applyShorten() {
   if (!model) {
     setStatus('Apri o crea un modello prima di usare Accorcia.');
@@ -1158,18 +1175,16 @@ async function applyShorten() {
         keepSide: state.keepSide,
         position: state.planePosition,
       });
-    if (!result?.geometry) throw new Error('Il taglio non ha prodotto geometria.');
-    const repaired = repairMeshGeometry(result.geometry, {
-      planarize: false,
-      preserveWinding: true,
-    });
-    const shortenedGeometry = repaired?.geometry ?? result.geometry;
+    const shortenedGeometry = closedCutGeometry(result);
+    if (!shortenedGeometry) throw new Error('Invalid cut topology');
     const finalGeometry = remainderGeometry
       ? combineGeometries([remainderGeometry, shortenedGeometry])
       : shortenedGeometry;
     if (!finalGeometry) throw new Error('Il taglio non ha prodotto geometria.');
-    if (repaired?.geometry) result.geometry.dispose();
     if (finalGeometry !== shortenedGeometry) shortenedGeometry.dispose();
+    if (remainderGeometry) {
+      objectNames = namesAfterRemoval(objectItems, targetTriangles, objectItems[selected.objectIndex]?.name);
+    }
     setModelGeometry(finalGeometry, false, { preserveSketch: true });
     updateHistoryButtons();
     setStatus(state.mode === 'middle'
@@ -1179,10 +1194,9 @@ async function applyShorten() {
       : t('Taglio laterale applicato. Il lato opposto e stato mantenuto.'));
   } catch (error) {
     console.error(`Errore Accorcia: ${error?.stack ?? error}`);
-    const previous = popUndoSnapshotForRollback();
-    if (previous) setModelGeometry(previous, false, { preserveSketch: true });
+    rollbackEdit();
     updateHistoryButtons();
-    setStatus('Taglio non riuscito: prova un asse diverso o una lunghezza meno vicina al bordo.');
+    setStatus('Impossibile chiudere la sezione. Prova un altro taglio o ripara la mesh.');
   } finally {
     if (!state.wholeModel) targetGeometry.dispose();
     if (remainderGeometry) remainderGeometry.dispose();
@@ -1290,9 +1304,7 @@ function drawSplitPreview() {
     : `Taglio ${splitAxisLabel(state.axis)} a ${formatMillimeters(state.position)}. ${state.cap ? 'Le superfici tagliate saranno chiuse.' : 'Le superfici tagliate restano aperte.'}`;
 }
 
-function splitHalfGeometry(side) {
-  const state = splitStateFromInputs();
-  if (!state || state.error) return null;
+function splitHalfGeometry(side, state) {
   const result = cutPlaneGeometry(model.geometry, {
     axis: state.axisKey,
     cap: state.cap,
@@ -1300,7 +1312,7 @@ function splitHalfGeometry(side) {
     keepSide: side,
     position: state.position,
   });
-  return result?.geometry ?? null;
+  return state.cap ? closedCutGeometry(result) : result?.geometry ?? null;
 }
 
 function exportSplitHalf(side) {
@@ -1310,14 +1322,20 @@ function exportSplitHalf(side) {
     setStatus(state?.error ?? 'Imposta un taglio valido.');
     return;
   }
-  const geometry = splitHalfGeometry(side);
-  if (!geometry) {
-    setStatus('Il taglio non ha prodotto una meta esportabile.');
-    return;
+  let geometry;
+  try {
+    geometry = splitHalfGeometry(side, state);
+    if (!geometry) throw new Error('Invalid cut topology');
+    const label = side === 'negative' ? 'negative' : 'positive';
+    exportGeometryAsStl(geometry, `${sanitizeFileBase(currentFileName)}-${splitAxisLabel(state.axis).toLowerCase()}-${label}.stl`);
+  } catch (error) {
+    console.error(error);
+    setStatus(state.cap
+      ? 'Impossibile chiudere la sezione. Prova un altro taglio o ripara la mesh.'
+      : 'Il taglio non ha prodotto una meta esportabile.');
+  } finally {
+    geometry?.dispose();
   }
-  const label = side === 'negative' ? 'negative' : 'positive';
-  exportGeometryAsStl(geometry, `${sanitizeFileBase(currentFileName)}-${splitAxisLabel(state.axis).toLowerCase()}-${label}.stl`);
-  geometry.dispose();
 }
 
 async function applySplit() {
@@ -1336,31 +1354,19 @@ async function applySplit() {
     title: t('Tagliato modello'),
     detail: `${t('asse')} ${splitAxisLabel(state.axis)}, ${t('centro')} ${formatMillimeters(state.position)}`,
   });
+  let negative;
+  let positive;
   try {
-    const negative = cutPlaneGeometry(model.geometry, {
-      axis: state.axisKey,
-      cap: state.cap,
-      discardCoplanarFaces: true,
-      keepSide: 'negative',
-      position: state.position,
-    });
-    const positive = cutPlaneGeometry(model.geometry, {
-      axis: state.axisKey,
-      cap: state.cap,
-      discardCoplanarFaces: true,
-      keepSide: 'positive',
-      position: state.position,
-    });
-    if (!negative?.geometry || !positive?.geometry) throw new Error('Il taglio non ha prodotto due meta valide.');
+    negative = splitHalfGeometry('negative', state);
+    positive = splitHalfGeometry('positive', state);
+    if (!negative || !positive) throw new Error('Il taglio non ha prodotto due meta valide.');
     if (state.separate) {
       const gap = Math.max(state.length * 0.01, 0.5);
       const offset = new THREE.Vector3();
       setAxisComponent(offset, state.axis, gap);
-      positive.geometry.translate(offset.x, offset.y, offset.z);
+      positive.translate(offset.x, offset.y, offset.z);
     }
-    const finalGeometry = combineGeometries([negative.geometry, positive.geometry]);
-    negative.geometry.dispose();
-    positive.geometry.dispose();
+    const finalGeometry = combineGeometries([negative, positive]);
     if (!finalGeometry) throw new Error('Il taglio non ha prodotto geometria.');
     setModelGeometry(finalGeometry, false, { preserveSketch: true });
     updateHistoryButtons();
@@ -1369,11 +1375,14 @@ async function applySplit() {
       : t('Modello tagliato. Le due meta sono rimaste nella posizione originale.'));
   } catch (error) {
     console.error(`Errore Separa: ${error?.stack ?? error}`);
-    const previous = popUndoSnapshotForRollback();
-    if (previous) setModelGeometry(previous, false, { preserveSketch: true });
+    rollbackEdit();
     updateHistoryButtons();
-    setStatus('Taglio non riuscito: prova una posizione piu interna o abilita la chiusura superfici.');
+    setStatus(state.cap
+      ? 'Impossibile chiudere la sezione. Prova un altro taglio o ripara la mesh.'
+      : 'Il taglio non ha prodotto due meta valide.');
   } finally {
+    negative?.dispose();
+    positive?.dispose();
     hideBusy();
   }
 }
@@ -1446,8 +1455,7 @@ async function applyHollow() {
       : `Svuotamento completato: parete ${formatMillimeters(thickness)}, ${result.report.outputTriangles} triangoli${boundaryText}.`);
   } catch (error) {
     console.error(`Errore Svuota: ${error?.stack ?? error}`);
-    const previous = popUndoSnapshotForRollback();
-    if (previous) setModelGeometry(previous, false, { preserveSketch: true });
+    rollbackEdit();
     updateHistoryButtons();
     setStatus('Svuotamento non riuscito: prova uno spessore minore o ripara la mesh prima di riprovare.');
   } finally {

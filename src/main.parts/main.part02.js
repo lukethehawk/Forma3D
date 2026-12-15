@@ -264,13 +264,6 @@ function objectDefaultName(index) {
   return currentLanguage === 'en' ? `Body ${index + 1}` : `Corpo ${index + 1}`;
 }
 
-function objectIndexForTriangles(triangles) {
-  const source = new Set(triangles);
-  return objectItems.findIndex((item) =>
-    item.triangles.length === triangles.length
-    && item.triangles.every((triangle) => source.has(triangle)));
-}
-
 function refreshObjectItems() {
   if (!model) {
     objectItems = [];
@@ -293,7 +286,7 @@ function refreshObjectItems() {
 
   objectItemsDeferred = false;
   const previousNames = objectNames.slice();
-  const components = collectConnectedComponents(model.geometry);
+  const components = collectConnectedComponents(model.geometry, undefined, true);
   objectItems = components.map((component, index) => ({
     index,
     id: `body-${index}`,
@@ -380,6 +373,7 @@ function setHistoryDrawerOpen(open) {
 
 function renderHistoryDrawer() {
   if (!ui.historyList || !ui.historyCount) return;
+  const undoHistory = undoStack.map((entry) => entry.action);
   const heading = ui.historyDrawer.querySelector('.history-drawer-heading strong');
   const summaryLabel = ui.historyDrawer.querySelector('.history-drawer-summary span:last-child');
   if (heading) heading.textContent = currentLanguage === 'en' ? 'History' : 'Storia';
@@ -415,33 +409,21 @@ function renderHistoryDrawer() {
   });
 }
 
-function clearHistoryMetadata() {
-  undoHistory.length = 0;
-  redoHistory.length = 0;
-  renderHistoryDrawer();
-}
-
 function clearUndoRedoHistory() {
-  for (const geometry of undoStack) geometry.dispose();
-  for (const geometry of redoStack) geometry.dispose();
-  undoStack.length = 0;
-  redoStack.length = 0;
-  clearHistoryMetadata();
+  modelHistory.clear();
   updateHistoryButtons();
 }
 
-function popUndoSnapshotForRollback() {
-  const previous = undoStack.pop();
-  undoHistory.pop();
-  renderHistoryDrawer();
-  return previous;
+function rollbackEdit() {
+  const previous = modelHistory.cancel();
+  if (previous) restoreModelState(previous);
 }
 
 function restoreToHistoryIndex(index) {
-  if (!Number.isInteger(index) || index < 0 || index >= undoHistory.length) return;
-  const steps = undoHistory.length - 1 - index;
+  if (!Number.isInteger(index) || index < 0 || index >= undoStack.length) return;
+  const steps = undoStack.length - 1 - index;
   for (let step = 0; step < steps; step += 1) {
-    restoreFrom(undoStack, redoStack, { silent: true });
+    restoreFrom(undoStack, { silent: true });
   }
   if (steps > 0) {
     updateHistoryButtons();
@@ -514,7 +496,8 @@ function renderObjectsDrawer() {
 
 function setModelGeometry(geometry, recordHistory = true, options = {}) {
   const { preserveSketch = false } = options;
-  if (recordHistory && model) snapshot();
+  if (recordHistory) snapshot();
+  if (patternDrawerOpen) setPatternDrawerOpen(false);
   clearTransientOverlays();
   clearSelection();
   clearMeasurement();
@@ -551,6 +534,7 @@ function setModelGeometry(geometry, recordHistory = true, options = {}) {
   geometry.computeBoundingSphere();
   model = new THREE.Mesh(geometry, modelMaterial);
   scene.add(model);
+  ui.fileName.textContent = currentFileName;
   snapPoints = collectDisplaySnapPoints(model.geometry, MODEL_EDGE_ANGLE);
   currentModelInfo = modelComplexityInfo({ size: currentModelInfo?.fileSizeBytes ?? 0 }, model.geometry);
   renderFileInfo();
@@ -561,35 +545,43 @@ function setModelGeometry(geometry, recordHistory = true, options = {}) {
     updateSketchApplyState();
     drawSketchPreview();
   }
+  modelHistory.commit();
   requestRender();
 }
 
-function snapshot(action = defaultHistoryAction()) {
-  undoStack.push(model.geometry.clone());
-  undoHistory.push(normalizeHistoryAction(action));
-  if (undoStack.length > 30) {
-    undoStack.shift().dispose();
-    undoHistory.shift();
-  }
-  for (const geometry of redoStack) geometry.dispose();
-  redoStack.length = 0;
-  redoHistory.length = 0;
-  updateHistoryButtons();
+function captureModelState() {
+  return {
+    geometry: model?.geometry.clone() ?? null,
+    names: objectNames.slice(),
+    fileName: currentFileName,
+    sourceStlName,
+    info: currentModelInfo,
+    guides: serializeGuides(),
+  };
 }
 
-function restoreFrom(source, destination, options = {}) {
-  if (!source.length) return;
-  if (model) destination.push(model.geometry.clone());
-  const geometry = source.pop();
-  if (source === undoStack && destination === redoStack) {
-    const action = undoHistory.pop();
-    if (action) redoHistory.push(action);
-  } else if (source === redoStack && destination === undoStack) {
-    const action = redoHistory.pop();
-    if (action) undoHistory.push(action);
+function snapshot(action = defaultHistoryAction()) {
+  modelHistory.begin(captureModelState(), normalizeHistoryAction(action));
+}
+
+function restoreModelState(state) {
+  if (state.geometry) {
+    currentFileName = state.fileName;
+    sourceStlName = state.sourceStlName;
+    currentModelInfo = state.info;
+    objectNames = state.names;
+    setModelGeometry(state.geometry, false);
+  } else {
+    clearCurrentModel();
   }
-  setModelGeometry(geometry, false, { preserveSketch: true });
-  ui.fileName.textContent = currentFileName;
+  restoreGuides(state.guides);
+}
+
+function restoreFrom(source, options = {}) {
+  if (!source.length) return;
+  const state = modelHistory.step(source, captureModelState());
+  if (!state) return;
+  restoreModelState(state);
   updateHistoryButtons();
   if (!options.silent) setStatus('Passaggio cronologia applicato.');
 }
@@ -625,9 +617,11 @@ function clearCurrentModel(message = 'Modello rimosso. Apri un STL o crea una nu
   clearPyramidPlacement();
   clearGearPlacement();
   clearPlanePlacement();
+  clearJointPlacement();
   clearCutPlacement();
   clearShortenPlacement();
   clearSplitPlacement();
+  clearHollowState();
   clearTextPlacement();
   clearTransformPreview();
   clearSketch();
@@ -651,6 +645,7 @@ function clearCurrentModel(message = 'Modello rimosso. Apri un STL o crea una nu
   setObjectsDrawerOpen(false);
   setPatternDrawerOpen(false);
   setHistoryDrawerOpen(false);
+  modelHistory.commit();
   updateHistoryButtons();
   setTool('select');
   setStatus(message);
@@ -688,6 +683,7 @@ function deleteSelectedRegion() {
     if (!geometry) {
       clearCurrentModel(t("Oggetto cancellato. Usa Ctrl+Z per ripristinarlo."));
     } else {
+      objectNames = namesAfterRemoval(objectItems, selectedTriangles);
       setModelGeometry(geometry, false, { preserveSketch: true });
       setStatus(currentLanguage === 'en'
         ? `Object deleted: ${removedCount} triangles removed. Use Ctrl+Z to undo.`
@@ -706,6 +702,7 @@ function deleteSelectedRegion() {
   if (!geometry) {
     clearCurrentModel('Tutte le superfici sono state cancellate. Usa Annulla per ripristinare.');
   } else {
+    objectNames = namesAfterRemoval(objectItems, selected.region.triangles);
     setModelGeometry(geometry, false, { preserveSketch: true });
     updateHistoryButtons();
     setStatus(`Superficie cancellata: ${triangleCount} triangoli rimossi. Usa Ctrl+Z per annullare.`);
@@ -883,6 +880,7 @@ async function repairCurrentMesh() {
     setStatus(formatRepairReport(report));
   } catch (error) {
     console.error(`Errore riparazione mesh: ${error?.stack ?? error}`);
+    rollbackEdit();
     setStatus('Non riesco a riparare questa mesh.');
   } finally {
     hideBusy();
@@ -2043,9 +2041,10 @@ function setSelectedObjectFromTriangles(triangles, point, objectIndex = null) {
 
 function selectObjectComponent(seedTriangle, point) {
   if (!model) return false;
+  const item = objectItems.find((body) => body.triangles.includes(seedTriangle));
+  if (item) return setSelectedObjectFromTriangles(item.triangles, point, item.index);
   const component = findConnectedComponent(model.geometry, seedTriangle);
-  const objectIndex = objectIndexForTriangles(component.triangles);
-  return setSelectedObjectFromTriangles(component.triangles, point, objectIndex >= 0 ? objectIndex : null);
+  return setSelectedObjectFromTriangles(component.triangles, point);
 }
 
 function selectObjectByIndex(index) {

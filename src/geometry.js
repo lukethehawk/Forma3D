@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { sealCutProfiles } from './cut-profile.js';
 
 const DEFAULT_TOLERANCE = 1e-4;
 
@@ -102,6 +103,30 @@ function buildTriangleEdgeMap(triangles) {
   return edgeMap;
 }
 
+// A closed shell subtends +/-4pi from an interior point. Unlike one ray this
+// also works when the sample is exactly aligned with an edge or a vertex.
+function shellContains(shell, point, vertex) {
+  const a = new THREE.Vector3();
+  const b = new THREE.Vector3();
+  const c = new THREE.Vector3();
+  const cross = new THREE.Vector3();
+  let angle = 0;
+  for (const index of shell.triangles) {
+    vertex(index, 0, a).sub(point).normalize();
+    vertex(index, 1, b).sub(point).normalize();
+    vertex(index, 2, c).sub(point).normalize();
+    angle += 2 * Math.atan2(a.dot(cross.crossVectors(b, c)), 1 + a.dot(b) + b.dot(c) + c.dot(a));
+  }
+  return Math.abs(angle) > 2 * Math.PI;
+}
+
+function containingShells(shells, child, vertex) {
+  const sample = vertex(child.triangles[0], 0, new THREE.Vector3());
+  return shells.filter((outer) =>
+    outer !== child && outer.closed && outer.box.containsBox(child.box)
+    && !outer.box.equals(child.box) && shellContains(outer, sample, vertex));
+}
+
 function orientTrianglesConsistently(points, triangles) {
   const edgeMap = buildTriangleEdgeMap(triangles);
   const neighbors = new Map();
@@ -127,19 +152,23 @@ function orientTrianglesConsistently(points, triangles) {
 
   const visited = new Set();
   let flippedTriangles = 0;
-  let components = 0;
+  const shells = [];
+  const vertex = (i, j, target) => target.copy(points[triangles[i][j]]);
 
   for (let seed = 0; seed < triangles.length; seed += 1) {
     if (visited.has(seed)) continue;
-    components += 1;
     const component = [];
-    const queue = [seed];
+    const stack = [seed];
     visited.add(seed);
+    const box = new THREE.Box3();
+    let closed = true;
 
-    while (queue.length) {
-      const currentIndex = queue.shift();
+    while (stack.length) {
+      const currentIndex = stack.pop();
       component.push(currentIndex);
       const current = triangles[currentIndex];
+      for (const index of current) box.expandByPoint(points[index]);
+      if (neighbors.get(currentIndex)?.length !== 3) closed = false;
       for (const edge of neighbors.get(currentIndex) ?? []) {
         if (visited.has(edge.triangleIndex)) continue;
         const neighbor = triangles[edge.triangleIndex];
@@ -150,24 +179,32 @@ function orientTrianglesConsistently(points, triangles) {
           flippedTriangles += 1;
         }
         visited.add(edge.triangleIndex);
-        queue.push(edge.triangleIndex);
+        stack.push(edge.triangleIndex);
       }
     }
 
     const volume = component.reduce((sum, triangleIndex) =>
       sum + triangleSignedVolume(points, triangles[triangleIndex]), 0);
-    if (volume < 0) {
-      for (const triangleIndex of component) {
+    shells.push({ triangles: component, box, volume, closed });
+  }
+
+  // Alternate material and void with nesting depth. Do not infer inside/outside
+  // for open patches from their position relative to the world origin.
+  for (const shell of shells) {
+    if (!shell.closed) continue;
+    const cavity = containingShells(shells, shell, vertex).length % 2 === 1;
+    if ((shell.volume < 0) !== cavity) {
+      for (const triangleIndex of shell.triangles) {
         [triangles[triangleIndex][1], triangles[triangleIndex][2]] =
           [triangles[triangleIndex][2], triangles[triangleIndex][1]];
       }
-      flippedTriangles += component.length;
+      flippedTriangles += shell.triangles.length;
     }
   }
 
   return {
     boundaryEdges,
-    components,
+    components: shells.length,
     flippedTriangles,
     nonManifoldEdges,
   };
@@ -639,7 +676,8 @@ export function repairMeshGeometry(geometry, options = {}) {
   if (!position) return null;
 
   const tolerance = Math.max(options.tolerance ?? DEFAULT_TOLERANCE, 1e-8);
-  const areaTolerance = Math.max(options.areaTolerance ?? tolerance * tolerance, 1e-16);
+  // triangleAreaSquared is measured in mm^4, not mm^2.
+  const areaTolerance = Math.max(options.areaTolerance ?? tolerance ** 4, 1e-20);
   const index = geometry.getIndex();
   const trianglesBefore = triangleCount(geometry);
   const verticesBefore = position.count;
@@ -668,10 +706,10 @@ export function repairMeshGeometry(geometry, options = {}) {
     canonicalBySource[sourceIndex] = group.index;
   }
 
-  const points = Array.from(vertexGroups.values())
+  let points = Array.from(vertexGroups.values())
     .sort((a, b) => a.index - b.index)
     .map((group) => group.sum.multiplyScalar(1 / group.count));
-  const triangles = [];
+  let triangles = [];
   const seenTriangles = new Set();
   let removedDegenerateTriangles = 0;
   let removedDuplicateTriangles = 0;
@@ -734,31 +772,23 @@ export function repairMeshGeometry(geometry, options = {}) {
       seenAfterPlanarize.add(sortedKey);
       cleanedTriangles.push(triangle);
     }
-    triangles.length = 0;
-    triangles.push(...cleanedTriangles);
+    triangles = cleanedTriangles;
   }
   if (!triangles.length) return null;
   const holeFill = fillConservativeBoundaryHoles(points, triangles, {
     ...options,
     areaTolerance,
   });
-  warnings.push(...holeFill.warnings);
+  for (const warning of holeFill.warnings) warnings.push(warning);
 
   const componentCleanup = removeSmallTriangleComponents(triangles, options);
-  if (componentCleanup.triangles !== triangles) {
-    triangles.length = 0;
-    triangles.push(...componentCleanup.triangles);
-  }
+  triangles = componentCleanup.triangles;
   if (componentCleanup.smallComponentsDetected && options.removeSmallComponents !== true) {
     warnings.push('small-components-detected');
   }
   if (!triangles.length) return null;
 
-  const compacted = compactIndexedTriangles(points, triangles);
-  points.length = 0;
-  points.push(...compacted.points);
-  triangles.length = 0;
-  triangles.push(...compacted.triangles);
+  ({ points, triangles } = compactIndexedTriangles(points, triangles));
 
   const topology = options.preserveWinding === true
     ? analyzeTriangleTopology(triangles)
@@ -818,7 +848,7 @@ export function findCoplanarRegion(
   geometry,
   seedTriangle,
   normalTolerance = 0.995,
-  distanceTolerance = DEFAULT_TOLERANCE,
+  distanceTolerance = 0.005,
 ) {
   const position = geometry.getAttribute('position');
   const triangleCount = (geometry.getIndex()?.count ?? position.count) / 3;
@@ -836,14 +866,17 @@ export function findCoplanarRegion(
       continue;
     }
 
-    candidates.set(triangle, triangleKeys(geometry, triangle, distanceTolerance));
+    candidates.set(triangle, triangleKeys(geometry, triangle, DEFAULT_TOLERANCE));
   }
 
-  const vertexToTriangles = new Map();
+  // The face thickness tolerance must not widen the weld radius. Adjacent
+  // triangles share a full edge, not just the tip of a corner.
+  const edgeToTriangles = new Map();
+  const edgesOf = (keys) => keys.map((key, i) => orderedEdgeKey(key, keys[(i + 1) % 3]));
   for (const [triangle, keys] of candidates) {
-    for (const key of keys) {
-      if (!vertexToTriangles.has(key)) vertexToTriangles.set(key, []);
-      vertexToTriangles.get(key).push(triangle);
+    for (const key of edgesOf(keys)) {
+      if (!edgeToTriangles.has(key)) edgeToTriangles.set(key, []);
+      edgeToTriangles.get(key).push(triangle);
     }
   }
 
@@ -853,8 +886,8 @@ export function findCoplanarRegion(
     const triangle = queue.pop();
     if (regionTriangles.has(triangle) || !candidates.has(triangle)) continue;
     regionTriangles.add(triangle);
-    for (const key of candidates.get(triangle)) {
-      for (const neighbor of vertexToTriangles.get(key) ?? []) {
+    for (const key of edgesOf(candidates.get(triangle))) {
+      for (const neighbor of edgeToTriangles.get(key) ?? []) {
         if (!regionTriangles.has(neighbor)) queue.push(neighbor);
       }
     }
@@ -869,7 +902,7 @@ export function findCoplanarRegion(
     normal: seedNormal.clone(),
     triangles: [...regionTriangles],
     vertexKeys,
-    tolerance: distanceTolerance,
+    tolerance: DEFAULT_TOLERANCE,
   };
 }
 
@@ -926,27 +959,16 @@ export function pushPullGeometry(geometry, region, distance) {
   return result;
 }
 
-function planeAxisValue(point, axis) {
-  return axis === 0 ? point.x : axis === 1 ? point.y : point.z;
-}
-
-function setPlaneAxisValue(point, axis, value) {
-  if (axis === 0) point.x = value;
-  else if (axis === 1) point.y = value;
-  else point.z = value;
-}
-
 function interpolatePlanePoint(a, b, da, db, axis, planePosition) {
   const denominator = da - db;
   const t = Math.abs(denominator) <= 1e-12 ? 0 : da / denominator;
   const point = a.clone().lerp(b, THREE.MathUtils.clamp(t, 0, 1));
-  setPlaneAxisValue(point, axis, planePosition);
+  point.setComponent(axis, planePosition);
   return point;
 }
 
 function clipTriangleToHalfSpace(points, distances, axis, planePosition, tolerance) {
   const clipped = [];
-  const intersections = [];
 
   for (let index = 0; index < points.length; index += 1) {
     const current = points[index];
@@ -961,15 +983,13 @@ function clipTriangleToHalfSpace(points, distances, axis, planePosition, toleran
     } else if (currentInside && !nextInside) {
       const intersection = interpolatePlanePoint(current, next, currentDistance, nextDistance, axis, planePosition);
       clipped.push(intersection);
-      intersections.push(intersection);
     } else if (!currentInside && nextInside) {
       const intersection = interpolatePlanePoint(current, next, currentDistance, nextDistance, axis, planePosition);
       clipped.push(intersection, next.clone());
-      intersections.push(intersection);
     }
   }
 
-  return { clipped, intersections };
+  return clipped;
 }
 
 function pushTrianglePositions(positions, a, b, c, areaTolerance) {
@@ -1007,404 +1027,99 @@ function pointInTriangle2D(point, a, b, c, sign) {
     && edge(c, a, point) >= tolerance;
 }
 
-function pointInPolygon2D(point, polygon) {
-  let inside = false;
-  for (let index = 0, previous = polygon.length - 1; index < polygon.length; previous = index, index += 1) {
-    const current = polygon[index];
-    const last = polygon[previous];
-    const intersects = ((current.y > point.y) !== (last.y > point.y))
-      && point.x < ((last.x - current.x) * (point.y - current.y)) / ((last.y - current.y) || 1e-20) + current.x;
-    if (intersects) inside = !inside;
-  }
-  return inside;
-}
-
-function normalizeLoopPoints(loop, axis, desiredNormalSign) {
-  const unique = [];
-  const seen = new Set();
-  for (const point of loop) {
-    const key = pointKey(point);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    unique.push(point.clone());
-  }
-  if (unique.length < 3) return null;
-
-  const projectionNormalSign = axis === 1 ? -1 : 1;
-  const desiredAreaSign = desiredNormalSign * projectionNormalSign;
-  const area = projectedArea(unique, axis);
-  if (Math.abs(area) < 1e-10) return null;
-  if (Math.sign(area) !== Math.sign(desiredAreaSign)) unique.reverse();
-  return unique;
-}
-
-function pushTriangleWithAxisNormal(triangles, a, b, c, axis, desiredNormalSign) {
-  const normal = new THREE.Vector3().subVectors(b, a).cross(new THREE.Vector3().subVectors(c, a));
-  const component = axis === 0 ? normal.x : axis === 1 ? normal.y : normal.z;
-  if (Math.sign(component || desiredNormalSign) === Math.sign(desiredNormalSign)) {
-    triangles.push([a, b, c]);
-  } else {
-    triangles.push([a, c, b]);
-  }
-}
-
-function loopCentroid(loop, target = new THREE.Vector3()) {
-  target.set(0, 0, 0);
-  for (const point of loop) target.add(point);
-  return target.multiplyScalar(1 / loop.length);
-}
-
-function angleAround(point, center, axis) {
-  const projected = projection2D(point, axis);
-  const projectedCenter = projection2D(center, axis);
-  return Math.atan2(projected.y - projectedCenter.y, projected.x - projectedCenter.x);
-}
-
-function rotateLoopToNearestAngle(loop, targetAngle, center, axis) {
-  let bestIndex = 0;
-  let bestDistance = Infinity;
-  for (let index = 0; index < loop.length; index += 1) {
-    const angle = angleAround(loop[index], center, axis);
-    const distance = Math.abs(Math.atan2(Math.sin(angle - targetAngle), Math.cos(angle - targetAngle)));
-    if (distance < bestDistance) {
-      bestDistance = distance;
-      bestIndex = index;
-    }
-  }
-  return [...loop.slice(bestIndex), ...loop.slice(0, bestIndex)];
-}
-
-function triangulateRingBetweenLoops(outerLoop, innerLoop, axis, desiredNormalSign) {
-  const triangles = [];
-  const center = loopCentroid(outerLoop).add(loopCentroid(innerLoop)).multiplyScalar(0.5);
-  const outer = [...outerLoop].sort((a, b) => angleAround(a, center, axis) - angleAround(b, center, axis));
-  let inner = [...innerLoop].sort((a, b) => angleAround(a, center, axis) - angleAround(b, center, axis));
-  inner = rotateLoopToNearestAngle(inner, angleAround(outer[0], center, axis), center, axis);
-
-  if (outer.length === inner.length) {
-    for (let index = 0; index < outer.length; index += 1) {
-      const next = (index + 1) % outer.length;
-      pushTriangleWithAxisNormal(triangles, outer[index], outer[next], inner[next], axis, desiredNormalSign);
-      pushTriangleWithAxisNormal(triangles, outer[index], inner[next], inner[index], axis, desiredNormalSign);
-    }
-    return triangles;
-  }
-
-  const count = Math.max(outer.length, inner.length);
-  for (let index = 0; index < count; index += 1) {
-    const outerCurrent = outer[Math.floor((index / count) * outer.length) % outer.length];
-    const outerNext = outer[Math.floor(((index + 1) / count) * outer.length) % outer.length];
-    const innerCurrent = inner[Math.floor((index / count) * inner.length) % inner.length];
-    const innerNext = inner[Math.floor(((index + 1) / count) * inner.length) % inner.length];
-    pushTriangleWithAxisNormal(triangles, outerCurrent, outerNext, innerNext, axis, desiredNormalSign);
-    pushTriangleWithAxisNormal(triangles, outerCurrent, innerNext, innerCurrent, axis, desiredNormalSign);
-  }
-  return triangles;
-}
-
-function triangulateLoop(loop, axis, desiredNormalSign) {
-  const unique = normalizeLoopPoints(loop, axis, desiredNormalSign);
-  if (!unique) return [];
-
-  const vertices = unique.map((point, index) => ({
-    index,
-    point,
-    projected: projection2D(point, axis),
-  }));
-  const triangles = [];
-  const sign = Math.sign(projectedArea(vertices.map((vertex) => vertex.point), axis)) || 1;
-  let guard = vertices.length * vertices.length;
-
-  while (vertices.length > 3 && guard > 0) {
-    guard -= 1;
-    let clipped = false;
-    for (let index = 0; index < vertices.length; index += 1) {
-      const previous = vertices[(index - 1 + vertices.length) % vertices.length];
-      const current = vertices[index];
-      const next = vertices[(index + 1) % vertices.length];
-      const cross = (
-        (current.projected.x - previous.projected.x) * (next.projected.y - current.projected.y)
-        - (current.projected.y - previous.projected.y) * (next.projected.x - current.projected.x)
-      ) * sign;
-      if (cross <= 1e-10) continue;
-
-      const containsPoint = vertices.some((candidate, candidateIndex) => {
-        if (
-          candidateIndex === index
-          || candidateIndex === (index - 1 + vertices.length) % vertices.length
-          || candidateIndex === (index + 1) % vertices.length
-        ) {
-          return false;
-        }
-        return pointInTriangle2D(candidate.projected, previous.projected, current.projected, next.projected, sign);
-      });
-      if (containsPoint) continue;
-
-      triangles.push([previous.point, current.point, next.point]);
-      vertices.splice(index, 1);
-      clipped = true;
-      break;
-    }
-    if (!clipped) break;
-  }
-
-  if (vertices.length === 3) {
-    triangles.push([vertices[0].point, vertices[1].point, vertices[2].point]);
-  } else if (!triangles.length && unique.length >= 3) {
-    for (let index = 1; index < unique.length - 1; index += 1) {
-      triangles.push([unique[0], unique[index], unique[index + 1]]);
-    }
-  }
-
-  return triangles;
-}
-
-function triangulateCutLoops(rawLoops, axis, desiredNormalSign) {
-  const loops = rawLoops
-    .map((loop) => normalizeLoopPoints(loop, axis, desiredNormalSign))
-    .filter(Boolean)
-    .map((points) => ({
-      area: Math.abs(projectedArea(points, axis)),
-      centroid: loopCentroid(points),
-      points,
-      projected: points.map((point) => projection2D(point, axis)),
-    }))
-    .sort((a, b) => b.area - a.area);
-  const used = new Set();
-  const triangles = [];
-
-  for (let outerIndex = 0; outerIndex < loops.length; outerIndex += 1) {
-    if (used.has(outerIndex)) continue;
-    const outer = loops[outerIndex];
-    const holes = [];
-    for (let candidateIndex = outerIndex + 1; candidateIndex < loops.length; candidateIndex += 1) {
-      if (used.has(candidateIndex)) continue;
-      const candidate = loops[candidateIndex];
-      if (pointInPolygon2D(projection2D(candidate.centroid, axis), outer.projected)) {
-        holes.push(candidate);
-        used.add(candidateIndex);
-      }
-    }
-
-    if (holes.length === 1) {
-      triangles.push(...triangulateRingBetweenLoops(outer.points, holes[0].points, axis, desiredNormalSign));
-    } else {
-      triangles.push(...triangulateLoop(outer.points, axis, desiredNormalSign));
-    }
-    used.add(outerIndex);
-  }
-
-  return triangles;
-}
-
-function buildCutLoops(segments, tolerance = DEFAULT_TOLERANCE) {
-  const vertices = [];
-  const vertexByKey = new Map();
-  const adjacency = new Map();
-  const edgeKeys = new Set();
-
-  const addVertex = (point) => {
-    const key = pointKey(point, tolerance);
-    if (!vertexByKey.has(key)) {
-      vertexByKey.set(key, vertices.length);
-      vertices.push(point.clone());
-    }
-    return vertexByKey.get(key);
+function clipHalf(geometry, axis, plane, side, options) {
+  const tolerance = Math.max(options.tolerance ?? 1e-5, 1e-8);
+  const areaTolerance = Math.max(options.areaTolerance ?? tolerance ** 4, 1e-20);
+  const positions = [];
+  const report = {
+    capLoops: 0, capTriangles: 0, clippedTriangles: 0, keptTriangles: 0,
+    openChains: 0, removedTriangles: 0, sourceTriangles: triangleCount(geometry),
   };
-
-  for (const segment of segments) {
-    const a = addVertex(segment[0]);
-    const b = addVertex(segment[1]);
-    if (a === b) continue;
-    const key = orderedEdgeKey(a, b);
-    if (edgeKeys.has(key)) continue;
-    edgeKeys.add(key);
-    if (!adjacency.has(a)) adjacency.set(a, new Set());
-    if (!adjacency.has(b)) adjacency.set(b, new Set());
-    adjacency.get(a).add(b);
-    adjacency.get(b).add(a);
-  }
-
-  const unused = new Set(edgeKeys);
-  const loops = [];
-  let openChains = 0;
-
-  while (unused.size) {
-    const [startKey] = unused;
-    const [start, next] = startKey.split('|').map(Number);
-    unused.delete(startKey);
-    const loop = [start, next];
-    let previous = start;
-    let current = next;
-
-    while (current !== start) {
-      const candidates = [...(adjacency.get(current) ?? [])]
-        .filter((candidate) => candidate !== previous && unused.has(orderedEdgeKey(current, candidate)));
-      if (!candidates.length) {
-        openChains += 1;
-        break;
-      }
-      const candidate = candidates[0];
-      unused.delete(orderedEdgeKey(current, candidate));
-      previous = current;
-      current = candidate;
-      if (current !== start) loop.push(current);
+  const sign = side === 1 ? -1 : 1;
+  for (let triangle = 0; triangle < report.sourceTriangles; triangle++) {
+    const points = [0, 1, 2].map((corner) => vertexAt(geometry, triangle, corner));
+    const distances = points.map((point) => {
+      const d = sign * (point.getComponent(axis) - plane);
+      if (Math.abs(d) > tolerance) return d;
+      point.setComponent(axis, plane);
+      return 0;
+    });
+    if (distances.every((d) => d < 0)
+      || (options.discardCoplanarFaces && distances.every((d) => d === 0))) {
+      report.removedTriangles++;
+      continue;
     }
-
-    if (current === start && loop.length >= 3) {
-      loops.push(loop.map((index) => vertices[index]));
+    const kept = distances.every((d) => d >= 0);
+    const polygon = kept ? points : clipTriangleToHalfSpace(points, distances, axis, plane, tolerance);
+    if (kept) report.keptTriangles++;
+    else report.clippedTriangles++;
+    for (let i = 1; i < polygon.length - 1; i++) {
+      pushTrianglePositions(positions, polygon[0], polygon[i], polygon[i + 1], areaTolerance);
     }
   }
+  return { positions, side, report, tolerance };
+}
 
-  return { loops, openChains };
+function cutResult(positions, report) {
+  // Coincident intersections can collapse to one vertex at STL precision.
+  let write = 0;
+  const a = new THREE.Vector3();
+  const b = new THREE.Vector3();
+  const c = new THREE.Vector3();
+  for (let i = 0; i < positions.length; i += 9) {
+    for (let j = i; j < i + 9; j++) positions[j] = Math.fround(positions[j]);
+    a.fromArray(positions, i);
+    b.fromArray(positions, i + 3).sub(a);
+    c.fromArray(positions, i + 6).sub(a);
+    if (b.cross(c).lengthSq() === 0) continue;
+    for (let j = i; j < i + 9; j++) positions[write++] = positions[j];
+  }
+  if (!write) return null;
+  positions.length = write;
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geometry.computeVertexNormals();
+  geometry.computeBoundingBox();
+  geometry.computeBoundingSphere();
+  return { geometry, report: { ...report, outputTriangles: positions.length / 9 } };
 }
 
 export function cutPlaneGeometry(geometry, options = {}) {
-  const position = geometry.getAttribute('position');
-  if (!position) return null;
-
-  const axisMap = { x: 0, y: 1, z: 2 };
-  const axis = axisMap[options.axis] ?? 0;
-  const planePosition = Number(options.position);
-  if (!Number.isFinite(planePosition)) return null;
-
-  const keepSide = options.keepSide === 'negative' ? 'negative' : 'positive';
-  const cap = options.cap !== false;
-  const tolerance = Math.max(options.tolerance ?? DEFAULT_TOLERANCE, 1e-8);
-  const areaTolerance = Math.max(options.areaTolerance ?? tolerance * tolerance, 1e-16);
-  const keepSign = keepSide === 'positive' ? 1 : -1;
-  const positions = [];
-  const segments = [];
-  const total = triangleCount(geometry);
-  let keptTriangles = 0;
-  let removedTriangles = 0;
-  let clippedTriangles = 0;
-  let outputTriangles = 0;
-
-  for (let triangle = 0; triangle < total; triangle += 1) {
-    const points = [0, 1, 2].map((corner) => vertexAt(geometry, triangle, corner, new THREE.Vector3()));
-    const distances = points.map((point) => keepSign * (planeAxisValue(point, axis) - planePosition));
-    const isCoplanarSourceFace = options.discardCoplanarFaces === true
-      && distances.every((distance) => Math.abs(distance) <= tolerance);
-    if (isCoplanarSourceFace) {
-      removedTriangles += 1;
-      continue;
-    }
-
-    const insideCount = distances.filter((distance) => distance >= -tolerance).length;
-
-    if (insideCount === 3) {
-      if (pushTrianglePositions(positions, points[0], points[1], points[2], areaTolerance)) {
-        keptTriangles += 1;
-        outputTriangles += 1;
-      }
-      continue;
-    }
-    if (insideCount === 0) {
-      removedTriangles += 1;
-      continue;
-    }
-
-    clippedTriangles += 1;
-    const { clipped, intersections } = clipTriangleToHalfSpace(points, distances, axis, planePosition, tolerance);
-    for (let index = 1; index < clipped.length - 1; index += 1) {
-      if (pushTrianglePositions(positions, clipped[0], clipped[index], clipped[index + 1], areaTolerance)) {
-        outputTriangles += 1;
-      }
-    }
-    if (intersections.length >= 2) {
-      segments.push([intersections[0], intersections[intersections.length - 1]]);
-    }
-  }
-
-  let capTriangles = 0;
-  let capLoops = 0;
-  let openChains = 0;
-  if (cap && segments.length) {
-    const loops = buildCutLoops(segments, tolerance);
-    capLoops = loops.loops.length;
-    openChains = loops.openChains;
-    const capNormalSign = keepSide === 'positive' ? -1 : 1;
-    for (const triangle of triangulateCutLoops(loops.loops, axis, capNormalSign)) {
-      if (pushTrianglePositions(positions, triangle[0], triangle[1], triangle[2], areaTolerance)) {
-        capTriangles += 1;
-        outputTriangles += 1;
-      }
-    }
-  }
-
-  if (!positions.length) return null;
-  const result = new THREE.BufferGeometry();
-  result.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  result.computeVertexNormals();
-  result.computeBoundingBox();
-  result.computeBoundingSphere();
-
-  return {
-    geometry: result,
-    report: {
-      capLoops,
-      capTriangles,
-      clippedTriangles,
-      keptTriangles,
-      openChains,
-      outputTriangles,
-      removedTriangles,
-      sourceTriangles: total,
-    },
-  };
+  const axis = { x: 0, y: 1, z: 2 }[options.axis] ?? 0;
+  const plane = Number(options.position);
+  if (!geometry.getAttribute('position') || !Number.isFinite(plane)) return null;
+  const half = clipHalf(geometry, axis, plane, options.keepSide === 'negative' ? 1 : 2, options);
+  if (!half.positions.length) return null;
+  if (options.cap === false) return cutResult(half.positions, half.report);
+  const sealed = sealCutProfiles([half], axis, plane, half.tolerance);
+  if (!sealed) return null;
+  const { capLoops, capTriangles } = sealed.profiles[0];
+  return cutResult(sealed.positions, { ...half.report, capLoops, capTriangles });
 }
 
 export function removeMiddleSectionGeometry(geometry, options = {}) {
-  const axisMap = { x: 0, y: 1, z: 2 };
-  const axis = axisMap[options.axis] ?? 0;
+  const axis = { x: 0, y: 1, z: 2 }[options.axis] ?? 0;
   const start = Number(options.start);
   const end = Number(options.end);
   if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return null;
-
-  const axisKey = ['x', 'y', 'z'][axis];
-  const negative = cutPlaneGeometry(geometry, {
-    axis: axisKey,
-    cap: options.cap !== false,
-    keepSide: 'negative',
-    position: start,
-  });
-  const positive = cutPlaneGeometry(geometry, {
-    axis: axisKey,
-    cap: options.cap !== false,
-    keepSide: 'positive',
-    position: end,
-  });
-  if (!negative?.geometry || !positive?.geometry) {
-    negative?.geometry?.dispose();
-    positive?.geometry?.dispose();
-    return null;
-  }
-
+  const settings = { ...options, discardCoplanarFaces: true };
+  const negative = clipHalf(geometry, axis, start, 1, settings);
+  const positive = clipHalf(geometry, axis, end, 2, settings);
+  if (!negative.positions.length || !positive.positions.length) return null;
   const gap = end - start;
-  const translation = new THREE.Vector3();
-  setPlaneAxisValue(translation, axis, -gap);
-  positive.geometry.translate(translation.x, translation.y, translation.z);
-
-  const result = combineGeometries([negative.geometry, positive.geometry]);
-  const report = {
+  for (let i = axis; i < positive.positions.length; i += 3) positive.positions[i] -= gap;
+  const sealed = options.cap === false ? null
+    : sealCutProfiles([negative, positive], axis, start, negative.tolerance);
+  if (!sealed && options.cap !== false) return null;
+  return cutResult(sealed?.positions ?? negative.positions.concat(positive.positions), {
     gap,
-    negativeCapTriangles: negative.report.capTriangles,
-    negativeTriangles: triangleCount(negative.geometry),
-    positiveCapTriangles: positive.report.capTriangles,
-    positiveTriangles: triangleCount(positive.geometry),
-    outputTriangles: result ? triangleCount(result) : 0,
+    negativeCapTriangles: sealed?.profiles[0].capTriangles ?? 0,
+    negativeTriangles: negative.positions.length / 9,
+    positiveCapTriangles: sealed?.profiles[1].capTriangles ?? 0,
+    positiveTriangles: positive.positions.length / 9,
     removedTriangles: negative.report.removedTriangles + positive.report.removedTriangles,
     sourceTriangles: triangleCount(geometry),
-  };
-  negative.geometry.dispose();
-  positive.geometry.dispose();
-  if (!result) return null;
-
-  return {
-    geometry: result,
-    report,
-  };
+  });
 }
 
 function collectBoundaryEdges(cornerKeys, triangleTotal) {
@@ -1539,7 +1254,7 @@ export function hollowGeometry(geometry, thickness, options = {}) {
   }
 
   const tolerance = Math.max(options.tolerance ?? DEFAULT_TOLERANCE, 1e-8);
-  const areaTolerance = Math.max(options.areaTolerance ?? tolerance * tolerance, 1e-16);
+  const areaTolerance = Math.max(options.areaTolerance ?? tolerance ** 4, 1e-20);
   const triangleTotal = Math.floor(position.count / 3);
   const positions = [];
   const cornerKeys = new Array(position.count);
@@ -1915,7 +1630,7 @@ export function findConnectedComponent(geometry, seedTriangle, tolerance = DEFAU
   };
 }
 
-export function collectConnectedComponents(geometry, tolerance = DEFAULT_TOLERANCE) {
+export function collectConnectedComponents(geometry, tolerance = DEFAULT_TOLERANCE, groupCavities = false) {
   const triangleTotal = triangleCount(geometry);
   const edgeMap = new Map();
 
@@ -1936,13 +1651,21 @@ export function collectConnectedComponents(geometry, tolerance = DEFAULT_TOLERAN
     const triangles = [];
     const queue = [seed];
     visited.add(seed);
+    let closed = true;
+    let volume = 0;
+    const box = new THREE.Box3();
 
     for (let index = 0; index < queue.length; index += 1) {
       const triangle = queue[index];
       triangles.push(triangle);
       const points = [0, 1, 2].map((corner) => vertexAt(geometry, triangle, corner, new THREE.Vector3()));
+      if (groupCavities) {
+        for (const point of points) box.expandByPoint(point);
+        volume += triangleSignedVolume(points, [0, 1, 2]);
+      }
       for (const [start, end] of [[0, 1], [1, 2], [2, 0]]) {
         const key = edgeKey(points[start], points[end], tolerance);
+        if (edgeMap.get(key).length !== 2) closed = false;
         for (const neighbor of edgeMap.get(key) ?? []) {
           if (visited.has(neighbor)) continue;
           visited.add(neighbor);
@@ -1951,10 +1674,21 @@ export function collectConnectedComponents(geometry, tolerance = DEFAULT_TOLERAN
       }
     }
 
-    components.push({ triangles });
+    components.push(groupCavities ? { triangles, closed, box, volume } : { triangles });
   }
 
-  return components;
+  if (!groupCavities || components.length < 2) return components;
+  const vertex = (i, j, target) => vertexAt(geometry, i, j, target);
+  const owners = new Map();
+  for (const shell of components) {
+    if (!shell.closed || shell.volume >= 0) continue;
+    const parents = containingShells(components, shell, vertex).sort((a, b) => Math.abs(a.volume) - Math.abs(b.volume));
+    if (parents[0]?.volume > 0) owners.set(shell, parents[0]);
+  }
+  for (const [child, parent] of owners) {
+    for (const triangle of child.triangles) parent.triangles.push(triangle);
+  }
+  return components.filter((shell) => !owners.has(shell));
 }
 
 export function transformTrianglesInGeometry(geometry, triangleIndexes, matrix) {

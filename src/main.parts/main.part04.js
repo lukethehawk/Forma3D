@@ -611,8 +611,7 @@ function applyMoveHole() {
     );
   } catch (error) {
     console.error(`Errore spostamento foro: ${error?.stack ?? error}`);
-    const previous = popUndoSnapshotForRollback();
-    if (previous) setModelGeometry(previous, false, { preserveSketch: true });
+    rollbackEdit();
     updateHistoryButtons();
     setStatus('Non riesco a spostare il foro su questa mesh.');
   }
@@ -925,8 +924,7 @@ function applySupportedProfilePushPull(distance) {
       : `Profilo spinto nel solido: ${distance.toFixed(2)} mm.`);
   } catch (error) {
     console.error(`Errore Spingi/Tira su profilo: ${error?.stack ?? error}`);
-    const previous = popUndoSnapshotForRollback();
-    if (previous) setModelGeometry(previous, false, { preserveSketch: true });
+    rollbackEdit();
     updateHistoryButtons();
     setStatus('Non riesco ad applicare Spingi/Tira su questo profilo: prova una distanza diversa o ripara la mesh.');
   } finally {

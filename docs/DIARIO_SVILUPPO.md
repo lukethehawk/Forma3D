@@ -9,7 +9,13 @@ state, selection, booleans, snapping or export.
 > Italian version / historical notes continue below after the English primary
 > section.
 
-## Current Operating Notes - 2026-07-10
+## Current Operating Notes - 0.2.0
+
+- `src/booleans.js` configures CDT clipping for all CSG operations.
+- `src/history.js` commits up to 30 mesh edits with their action, names, file
+  metadata and guides. Empty states are valid. Failed edits retain redo.
+- Face selection allows 0.005 mm plane deviation but still uses a 0.0001 mm
+  vertex key and requires a shared edge.
 
 Recent work consolidated Forma3D as an STL mesh editor with separate face and
 connected-body workflows:
@@ -21,9 +27,7 @@ connected-body workflows:
   detailed command popup.
 - `Select` uses single click for planar face selection and double click for the
   clicked connected body.
-- Object selection no longer selects the whole STL mesh. It uses
-  `findConnectedComponent()` from the clicked triangle and selects only that
-  connected island.
+- Object selection reuses the body list, including recognized inner shells.
 - `Delete` on an object removes only that body, not the whole model.
 - `Transform` automatically switches to Object mode and edits only the selected
   body. If a face was selected, it is converted to the connected body first.
@@ -189,7 +193,7 @@ Core controller state:
 - `sourceStlName`: original STL/project source name stored in project files.
 - `objectItems`: connected-body metadata rebuilt from geometry components.
 - `objectNames`: body names restored from project files where possible.
-- `undoStack` / `redoStack`: cloned `BufferGeometry` snapshots.
+- `undoStack` / `redoStack`: model snapshots with action and metadata.
 - `snapPoints`: structural vertices, midpoints and face centers.
 - temporary tool states: hole, move hole, primitives, cut, text, sketch and
   measurement.
@@ -264,7 +268,7 @@ STL has no unit metadata; Forma3D treats units as millimeters.
 - remove degenerate triangles;
 - remove duplicate triangles;
 - propagate triangle orientation along shared edges;
-- orient closed components outward when possible;
+- orient closed shells according to their nesting depth;
 - conservatively planarize vertices near large almost-flat faces;
 - detect boundary loops and distinguish closed loops from open/branched chains;
 - conservatively close only small planar boundary loops;
@@ -302,7 +306,7 @@ Object selection:
 
 1. raycast the mesh;
 2. take the clicked triangle;
-3. call `findConnectedComponent()`;
+3. reuse the matching body, or call `findConnectedComponent()` if deferred;
 4. compute a bounding box for that triangle island;
 5. create a strong blue object overlay;
 6. save `selected.type = 'object'`.
@@ -312,8 +316,8 @@ can live inside the same STL mesh.
 
 ## Connected Body Metadata
 
-`refreshObjectItems()` calls `collectConnectedComponents(model.geometry)` and
-stores every connected triangle island in `objectItems`. This metadata layer is
+`refreshObjectItems()` groups connected shells into bodies, including recognized
+cavities, and stores them in `objectItems`. This metadata layer is
 used by project save/open, selection export and the compact `Objects` drawer.
 For very large meshes, `currentModelInfo.skipConnectedComponents` prevents this
 automatic scan during import; the drawer shows that object analysis was
@@ -410,17 +414,14 @@ stays inside the target bounding box, Shorten uses the middle-section workflow
 and closes the gap. If the window touches or crosses an edge, Shorten
 automatically turns it into a side cut and keeps the opposite side.
 
-`cutPlaneGeometry()` classifies each triangle against the axis-aligned cut
-plane, keeps triangles on the chosen side, removes triangles on the discarded
-side, clips intersecting triangles, collects intersection segments, rebuilds
-cut loops and triangulates each loop as a cap when enabled.
-
-`removeMiddleSectionGeometry()` supports the automatically detected internal cut
-mode. It performs two capless plane cuts, removes the section between them,
-translates the positive side back by the removed gap, combines the two remaining
-sections and lets the repair pass weld coincident vertices. This is the workflow
-for preserving both functional ends of a part while shortening a mostly regular
-middle span.
+`clipHalf()` clips triangles against a plane. `src/cut-profile.js` collects
+the exposed edges on the plane, subdivides both rims at crossings and
+T-junctions and triangulates them with the cdt2d build in three-bvh-csg.
+Each cell has two material bits. Crossing a constrained edge toggles the
+corresponding bit. Only cells belonging to exactly one side are capped, with
+outward winding. This keeps holes open and avoids coincident interior walls.
+`closedCutGeometry()` checks the repaired topology for both Shorten and capped
+Split, including direct half export. The open Split option skips that check.
 
 The preview is deliberately lightweight: blue plane plus orange removed volume
 from the bounding box. The mesh is not continuously cut while editing inputs,
@@ -428,11 +429,9 @@ which keeps large STL interaction more responsive.
 
 Known limits:
 
-- caps are generated per closed loop, so complex hollow/non-manifold sections
-  can still need slicer validation or mesh repair;
-- the tool is currently axis-aligned, not arbitrary-plane;
-- middle-section fusion works best when the two cut cross-sections are similar;
-- open chains are tracked internally but not exposed in the UI yet.
+- only axis-aligned cuts are supported;
+- disjoint sections are not connected across empty space;
+- branched or open rims can prevent sealing; check self-intersections in a slicer.
 
 ### Split / Cut and Separate
 
@@ -487,18 +486,11 @@ Known limits:
 - no drain holes yet;
 - no `hollow selected body` mode yet.
 
-Important interaction with `Shorten`: the middle-section workflow uses
-`repairMeshGeometry(..., { preserveWinding: true })`. The default repair pass
-orients every connected component toward positive volume, which is useful for
-ordinary solids but wrong for hollow meshes because the inner shell must keep
-inverted winding to remain a cavity. Preserving winding lets median shortening
-weld and clean the mesh without turning the hollow interior into a second
-positive solid.
-
-Side `Shorten` cuts also preserve winding and use ring caps when they cut a
-hollow mesh. If the cut plane finds one loop inside another, the cap is
-triangulated as a wall ring between outer and inner loops instead of a filled
-face across the cavity.
+Repair checks nesting of closed shells using bounding boxes and solid angles.
+Orientation alternates with depth; open patches are not flipped by volume.
+Shorten uses `preserveWinding: true` without planarization. Nested closed shells
+with negative volume are grouped with their enclosing positive body for selection.
+This assumes clean, non-intersecting shells.
 
 ## 3D Text
 
@@ -582,7 +574,7 @@ coplanar face centers, avoiding noisy STL triangulation diagonals.
 - Delete can leave open boundaries.
 - 3D text becomes mesh after applying.
 - Hole recognition is heuristic.
-- Undo/redo stores geometry, not the full UI state.
+- Undo/redo stores model data, not the full UI state.
 - Gear is appended as a separate body, not CSG-unioned.
 - The main controller is still large; future refactoring should extract modules.
 
@@ -622,7 +614,11 @@ Questo file e' la memoria tecnica del progetto. Prima di fare nuove modifiche
 conviene leggerlo insieme a `README.md`, per ricordare perche certe scelte sono
 state fatte e dove intervenire senza rompere il flusso esistente.
 
-## Aggiornamento operativo 2026-07-10
+## Aggiornamento operativo 0.2.0
+
+- `src/booleans.js` configura il clipping CDT per tutte le operazioni CSG.
+- La riparazione evita di passare interi array come argomenti di funzione
+  su mesh grandi. Test di regressione: sfera da 152.960 triangoli.
 
 Le ultime sessioni hanno consolidato l'app come editor STL con strumenti
 separati per facce e corpi connessi. I punti piu importanti da ricordare prima
@@ -634,9 +630,7 @@ di intervenire ancora:
   guida rapida vive nel pulsante dedicato `Help`;
 - `Select` usa click singolo per selezionare una faccia e doppio click per
   selezionare il corpo connesso cliccato;
-- la selezione oggetto non prende piu' tutta la mesh STL: usa
-  `findConnectedComponent()` sul triangolo cliccato e seleziona solo l'isola di
-  triangoli collegata;
+- la selezione oggetto riusa la lista dei corpi, incluse le cavita riconosciute;
 - `Delete` su un oggetto rimuove solo quel corpo, non tutto il modello;
 - `Transform` passa automaticamente a modalita oggetto e agisce solo sul corpo
   selezionato. Se prima era selezionata una faccia, la selezione viene convertita
@@ -847,7 +841,7 @@ Il controller principale usa variabili di stato semplici:
   triangles }` per un corpo connesso.
 - `activeTool`: strumento attivo.
 - `currentFileName`: nome usato per esportare.
-- `undoStack` / `redoStack`: cloni di geometrie per annulla/rifai.
+- `undoStack` / `redoStack`: stati del modello con azione e metadati.
 - `snapPoints`: vertici raccolti dalla geometria corrente.
 - stati temporanei degli strumenti: `holeCreate`, `holeMove`, `boxPlacement`,
   `cylinderPlacement`, `conePlacement`, `pyramidPlacement`, `planePlacement`,
@@ -968,8 +962,7 @@ sulla triangolazione STL senza cercare di ricostruire un solido CAD:
   coincidenti;
 - propaga l'orientamento dei triangoli lungo gli spigoli condivisi per rendere
   piu' coerenti le normali;
-- prova a orientare verso l'esterno ogni componente chiusa usando il volume
-  firmato;
+- orienta i gusci chiusi in base alla profondita di annidamento;
 - planarizza in modo conservativo i vertici molto vicini a superfici grandi e
   quasi piane (`planarizeNearlyCoplanarVertices()`), utile dopo booleane che
   lasciano micro-triangoli leggermente fuori piano;
@@ -1028,27 +1021,12 @@ di superfici elimina tutti i triangoli.
 
 ## Annulla e rifai
 
-La storia conserva cloni di `BufferGeometry` e metadati UI leggeri.
-
-- `snapshot()` salva la geometria corrente in `undoStack`, massimo 30 stati, e
-  svuota `redoStack`.
-- `undoHistory` e `redoHistory` restano paralleli a `undoStack` e `redoStack`:
-  ogni voce contiene solo `title`, `detail` e `createdAt`, senza duplicare
-  geometrie.
-- `restoreFrom(source, destination)` sposta la geometria corrente nello stack di
-  destinazione, poi ripristina l'ultima geometria dello stack sorgente e muove
-  anche la voce history corrispondente.
-- Il drawer `History`, sotto `Objects`, mostra le ultime azioni annullabili. La
-  voce corrente e' evidenziata; cliccare una voce precedente chiama ripetutamente
-  `restoreFrom(undoStack, redoStack)` fino allo snapshot richiesto, quindi Redo
-  continua a funzionare.
-
-Le operazioni booleane e Spingi/Tira chiamano `snapshot()` prima di modificare.
-
-Nota: la history e' un log operativo di snapshot mesh, non una timeline CAD
-parametrica. Non salva parametri modificabili retroattivamente, vincoli o feature
-tree. Se in futuro serve un undo piu completo, introdurre un oggetto stato con
-`geometry`, `fileName`, `selection`, ecc.
+In `src/history.js`, `snapshot()` prepara una modifica e il controller la
+conferma solo dopo aver installato il risultato. Una modifica fallita non
+elimina Rifai. Ogni voce contiene geometria (anche nulla), nomi, metadati
+del file, guide e descrizione. Limite: 30 azioni. `restoreFrom(source)`
+sposta lo stato corrente nello stack opposto. Il pannello Storia consente
+di tornare a uno stato precedente, senza ricostruire una timeline CAD.
 
 ## Selezione facce e oggetti
 
@@ -1068,7 +1046,8 @@ Se la selezione e' una faccia:
 
 - calcola normale e piano dal triangolo seed;
 - cerca triangoli con normale quasi uguale e distanza dal piano entro tolleranza;
-- costruisce adiacenze per vertici quantizzati;
+- accetta scarti dal piano di 0,005 mm e costruisce adiacenze per spigoli
+  condivisi, mantenendo la quantizzazione dei vertici a 0,0001 mm;
 - fa una visita a grafo per ottenere solo la regione connessa.
 
 Questa logica serve a far percepire come unica faccia una superficie STL fatta
@@ -1077,7 +1056,7 @@ da molti triangoli.
 Se la selezione e' un oggetto:
 
 1. `selectObjectAt()` prende il triangolo cliccato;
-2. `findConnectedComponent()` visita i triangoli collegati da spigoli condivisi;
+2. cerca il corpo gia analizzato, con fallback a `findConnectedComponent()`;
 3. `selectionBoxFromTriangles()` calcola il box del solo corpo connesso;
 4. `createSelectionBoxOverlay()` crea un box blu visibile, con spigoli spessi e
    marker sugli angoli;
@@ -1090,8 +1069,8 @@ di triangoli cliccata.
 
 ## Metadati dei corpi connessi
 
-`refreshObjectItems()` usa `collectConnectedComponents(model.geometry)` e
-salva ogni isola di triangoli connessi in `objectItems`. Questo strato viene
+`refreshObjectItems()` raggruppa le componenti con le cavita riconosciute e
+salva ogni corpo in `objectItems`. Questo strato viene
 usato da salvataggio/apertura progetto, export selezione e drawer compatto
 `Objects`.
 Sulle mesh molto grandi, `currentModelInfo.skipConnectedComponents` evita questa
@@ -1252,17 +1231,14 @@ usa il flusso mediano e richiude il vuoto. Se la finestra tocca o supera un
 bordo, Accorcia passa automaticamente al taglio laterale e mantiene il lato
 opposto.
 
-`cutPlaneGeometry()` classifica ogni triangolo rispetto al piano assiale,
-mantiene i triangoli dal lato scelto, elimina quelli dal lato scartato, taglia i
-triangoli intersecati, raccoglie i segmenti di intersezione, ricostruisce i loop
-e triangola ogni loop come tappo quando l'opzione e' attiva.
-
-`removeMiddleSectionGeometry()` supporta la modalita interna rilevata in
-automatico. Esegue due tagli senza cap, rimuove la sezione tra i due piani,
-trasla il lato positivo indietro della distanza rimossa, combina le due sezioni
-rimaste e lascia alla riparazione leggera il weld dei vertici coincidenti.
-Questo flusso serve quando si vogliono preservare entrambe le estremita
-funzionali di un pezzo accorciando solo una zona centrale abbastanza regolare.
+`clipHalf()` taglia i triangoli contro il piano. `src/cut-profile.js` ricava
+i bordi esposti, suddivide gli spigoli alle intersezioni e alle giunzioni a T
+e usa il triangolatore cdt2d incluso in three-bvh-csg. Due bit per cella
+indicano la presenza di materiale sui due lati. Solo le celle con materiale
+su un lato ricevono un tappo, orientato verso l'esterno. In questo modo i
+fori restano aperti e non si creano pareti interne sovrapposte.
+`closedCutGeometry()` controlla la topologia dopo la riparazione per Accorcia
+e Separa con chiusura, anche per l'export diretto di una meta.
 
 La preview e' volutamente leggera: piano blu e volume arancione rimosso dal
 bounding box. La mesh non viene tagliata continuamente mentre si cambiano gli
@@ -1270,12 +1246,10 @@ input, cosi l'interazione resta piu reattiva anche su STL grandi.
 
 Limiti noti:
 
-- i cap vengono generati per loop chiuso; sezioni cave/non-manifold complesse
-  possono richiedere comunque verifica nello slicer o riparazione mesh;
-- il tool e' assiale X/Y/Z, non ancora un piano arbitrario;
-- la fusione mediana funziona meglio quando le due sezioni tagliate hanno forme
-  simili;
-- le catene aperte sono tracciate internamente ma non ancora esposte nella UI.
+- solo piani assiali X/Y/Z;
+- non si creano ponti tra sezioni disgiunte;
+- contorni ramificati o aperti possono impedire la chiusura. Verificare
+  eventuali auto-intersezioni nello slicer.
 
 ### Separa / taglia e dividi
 
@@ -1331,18 +1305,11 @@ Limiti noti:
 - i fori di drenaggio sono TODO;
 - lo svuotamento del solo corpo selezionato e' TODO.
 
-Interazione importante con `Accorcia`: il flusso mediano rilevato automaticamente usa
-`repairMeshGeometry(..., { preserveWinding: true })`. La riparazione standard
-orienta ogni componente con volume positivo, cosa utile per solidi normali ma
-sbagliata per mesh svuotate, perche il guscio interno deve mantenere winding
-invertito per restare una cavita. Preservare il winding consente di saldare e
-ripulire la mesh senza trasformare l'interno svuotato in un secondo solido
-positivo.
-
-Anche i tagli laterali di `Accorcia` preservano il winding e usano cap ad
-anello quando tagliano una mesh cava. Se il piano di taglio trova un loop dentro
-un altro, il tappo viene triangolato come cornice tra loop esterno e interno,
-non come faccia piena che chiude la cavita.
+Ripara mesh rileva i gusci chiusi annidati con bounding box e angoli solidi.
+L'orientamento si alterna con la profondita; le superfici aperte non vengono
+invertite in base al volume. Accorcia usa `preserveWinding: true` senza
+planarizzare. La selezione raggruppa i gusci chiusi a volume negativo con il
+corpo positivo che li contiene. Si assumono gusci puliti e non intersecanti.
 
 Le primitive solide nel menu `Solidi` condividono la stessa logica UI:
 
@@ -1734,7 +1701,7 @@ Shortcut principali:
 - Il testo 3D e' una geometria mesh, non testo modificabile dopo l'applicazione.
 - La rilevazione fori e' euristica.
 - Le normali di STL sporchi possono rendere ambigue facce, fori e sottrazioni.
-- Undo/redo salva solo geometrie, non stato UI completo.
+- Undo/redo salva dati del modello, non lo stato UI completo.
 - L'ingranaggio viene aggiunto come corpo separato: e' stabile e stampabile, ma
   non e' una vera unione/sottrazione CSG del profilo dentato.
 - `src/main.parts` contiene molta logica in un controller grande: nel tempo

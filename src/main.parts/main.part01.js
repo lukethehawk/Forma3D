@@ -5,7 +5,9 @@ import { STLLoader } from 'three/addons/loaders/STLLoader.js';
 import { STLExporter } from 'three/addons/exporters/STLExporter.js';
 import { OBJExporter } from 'three/addons/exporters/OBJExporter.js';
 import { FontLoader } from 'three/addons/loaders/FontLoader.js';
-import { ADDITION, Brush, Evaluator, SUBTRACTION } from 'three-bvh-csg';
+import { ADDITION, Brush, SUBTRACTION } from 'three-bvh-csg';
+import { createBooleanEvaluator } from './booleans.js';
+import { createHistory, namesAfterRemoval } from './history.js';
 import helvetikerRegularUrl from 'three/examples/fonts/helvetiker_regular.typeface.json?url';
 import helvetikerBoldUrl from 'three/examples/fonts/helvetiker_bold.typeface.json?url';
 import optimerRegularUrl from 'three/examples/fonts/optimer_regular.typeface.json?url';
@@ -212,15 +214,11 @@ let pushPullHandleDrag = null;
 let pushPullHandlePreview = null;
 let pushPullHandleFrameRequest = 0;
 let pushPullHandlePendingDistance = 0;
-const undoStack = [];
-const redoStack = [];
-const undoHistory = [];
-const redoHistory = [];
+const modelHistory = createHistory();
+const { undo: undoStack, redo: redoStack } = modelHistory;
 const raycaster = new THREE.Raycaster();
 const pointer = new THREE.Vector2();
-const evaluator = new Evaluator();
-evaluator.useGroups = false;
-evaluator.attributes = ['position', 'normal'];
+const evaluator = createBooleanEvaluator();
 const fontLoader = new FontLoader();
 const textFontSources = {
   helvetiker: {
@@ -1130,7 +1128,7 @@ const staticTranslations = {
     'Apri o crea un modello prima di usare Accorcia.': 'Open or create a model before using Shorten.',
     'Taglio in corso...': 'Cutting...',
     'Sto tagliando la mesh e richiudendo la superficie.': 'Cutting the mesh and capping the surface.',
-    'Taglio non riuscito: prova un asse diverso o una lunghezza meno vicina al bordo.': 'Cut failed: try a different axis or a length less close to the edge.',
+    'Impossibile chiudere la sezione. Prova un altro taglio o ripara la mesh.': 'Could not close the section. Try a different cut or repair the mesh.',
     'Imposta un taglio valido.': 'Set a valid cut.',
     Separa: 'Split',
     'Taglia il modello con un piano e opzionalmente separa le due meta.': 'Cut the model with a plane and optionally separate the two halves.',
@@ -1155,7 +1153,6 @@ const staticTranslations = {
     'Il taglio non ha prodotto geometria.': 'The cut did not produce geometry.',
     'Modello tagliato e separato in due corpi.': 'Model cut and separated into two bodies.',
     'Modello tagliato. Le due meta sono rimaste nella posizione originale.': 'Model cut. The two halves stayed in the original position.',
-    'Taglio non riuscito: prova una posizione piu interna o abilita la chiusura superfici.': 'Cut failed: try a more internal position or enable surface capping.',
     'Guscio modello': 'Model shell',
     'Svuota il modello mantenendo la superficie esterna e creando una parete interna.': 'Hollow the model by keeping the outside surface and creating an inner wall.',
     'Funziona meglio su mesh chiuse e pulite. Dettagli piu piccoli dello spessore possono auto-intersecarsi.': 'Works best on closed, clean meshes. Details smaller than the wall thickness may self-intersect.',

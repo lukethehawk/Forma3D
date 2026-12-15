@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
+import { STLExporter } from 'three/addons/exporters/STLExporter.js';
+import { STLLoader } from 'three/addons/loaders/STLLoader.js';
+import { ADDITION, Brush, SUBTRACTION } from 'three-bvh-csg';
+import { createBooleanEvaluator } from '../src/booleans.js';
 import {
   collectConnectedComponents,
   combineGeometries,
@@ -36,6 +40,40 @@ function findTopTriangle(geometry) {
     if (normal.z > 0.99) return triangle;
   }
   throw new Error('Top triangle not found');
+}
+
+function stlRoundTrip(geometry) {
+  const data = new STLExporter().parse(new THREE.Mesh(geometry), { binary: true });
+  return new STLLoader().parse(data.buffer);
+}
+
+function signedVolume(geometry) {
+  const { position } = geometry.attributes;
+  let volume = 0;
+  for (let i = 0; i < position.count; i += 3) {
+    const [a, b, c] = [0, 1, 2].map((j) => new THREE.Vector3().fromBufferAttribute(position, i + j));
+    volume += a.dot(b.cross(c)) / 6;
+  }
+  return volume;
+}
+
+function assertClosed(geometry) {
+  const edges = new Map();
+  const position = geometry.attributes.position;
+  for (let i = 0; i < position.count; i += 3) {
+    const keys = [0, 1, 2].map((j) => new THREE.Vector3().fromBufferAttribute(position, i + j).toArray().join(','));
+    for (let j = 0; j < 3; j++) {
+      const a = keys[j];
+      const b = keys[(j + 1) % 3];
+      const edge = [a, b].sort().join('|');
+      const uses = edges.get(edge) ?? [];
+      uses.push(a < b ? 1 : -1);
+      edges.set(edge, uses);
+    }
+  }
+  for (const [key, uses] of edges) {
+    assert.deepEqual(uses.sort(), [-1, 1], key);
+  }
 }
 
 function findTrianglesByNormal(geometry, predicate) {
@@ -139,6 +177,19 @@ test('findCoplanarRegion groups the two triangles of a box face', () => {
   const region = findCoplanarRegion(geometry, findTopTriangle(geometry));
   assert.equal(region.triangles.length, 2);
   assert.ok(region.normal.z > 0.99);
+});
+
+test('face selection tolerates STL noise but does not cross a corner or a real crease', () => {
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute([
+    0, 0, 0, 40, 0, 0, 40, 20, 0,
+    0, 0, 0, 40, 20, 0, 0, 20, 0.0002,
+    40, 20, 0, 60, 20, 0, 60, 40, 0,
+    40, 0, 0, 60, 0, 0.1, 40, 20, 0,
+  ], 3));
+  assert.deepEqual(findCoplanarRegion(geometry, 0).triangles, [0, 1]);
+  assert.deepEqual(findCoplanarRegion(geometry, 1).triangles.sort(), [0, 1]);
+  assert.deepEqual(findCoplanarRegion(geometry, 0, 0.995, 0.0001).triangles, [0]);
 });
 
 test('pushPullGeometry moves a planar cap and stretches the solid', () => {
@@ -286,6 +337,70 @@ test('cutPlaneGeometry can cut without cap for advanced/debug workflows', () => 
   assert.ok(Math.abs(result.geometry.boundingBox.max.x - 5) < 1e-6);
 });
 
+test('Split preserves both through-holes, including rim subdivisions, in each STL half', () => {
+  const profile = new THREE.Shape();
+  profile.moveTo(-20, -10);
+  profile.lineTo(20, -10);
+  profile.lineTo(20, 10);
+  profile.lineTo(-20, 10);
+  profile.closePath();
+  for (const x of [-10, 10]) {
+    const hole = new THREE.Path();
+    hole.absarc(x, 0, 3, 0, 2 * Math.PI, true);
+    profile.holes.push(hole);
+  }
+  const plate = new THREE.ExtrudeGeometry(profile, { depth: 10, bevelEnabled: false, curveSegments: 12 });
+  for (const keepSide of ['positive', 'negative']) {
+    const cut = cutPlaneGeometry(plate, { axis: 'z', position: 5, keepSide, discardCoplanarFaces: true });
+    const half = stlRoundTrip(cut.geometry);
+    assertClosed(half);
+    assert.ok(Math.abs(signedVolume(half) * 2 - signedVolume(plate)) < 1e-4);
+    const mesh = new THREE.Mesh(half, new THREE.MeshBasicMaterial({ side: THREE.DoubleSide }));
+    for (const x of [-10, 10]) {
+      const ray = new THREE.Raycaster(new THREE.Vector3(x, 0, 11), new THREE.Vector3(0, 0, -1));
+      assert.equal(ray.intersectObject(mesh).length, 0);
+    }
+  }
+});
+
+test('CSG produces closed STL meshes for holes, bosses and rectangular cutters', () => {
+  const evaluator = createBooleanEvaluator();
+  function apply(source, tool, operation) {
+    const body = new Brush(source);
+    body.geometry.clearGroups();
+    body.updateMatrixWorld(true);
+    tool.updateMatrixWorld(true);
+    const stl = stlRoundTrip(evaluator.evaluate(body, tool, operation).geometry);
+    const { report } = repairMeshGeometry(stl, { planarize: false, preserveWinding: true });
+    assert.equal(report.boundaryEdges, 0);
+    assert.equal(report.nonManifoldEdges, 0);
+    assert.equal(report.components, 1);
+    return stl;
+  }
+  const plate = () => new THREE.BoxGeometry(40, 25, 10).toNonIndexed();
+  const cylinder = (x, y, depth, offset = 0) => {
+    const tool = new Brush(new THREE.CylinderGeometry(2, 2, depth + 0.02, 64));
+    tool.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, 1));
+    tool.position.set(x, y, 5 - depth / 2 + 0.01 + offset);
+    return tool;
+  };
+  const area = 64 * 2 * Math.sin(2 * Math.PI / 64);
+  const blind = apply(plate(), cylinder(3, 2, 4), SUBTRACTION);
+  assert.ok(Math.abs(signedVolume(blind) - (10000 - 4 * area)) < 0.01);
+  const boss = apply(plate(), cylinder(3, 2, 6, 4), ADDITION);
+  assert.ok(Math.abs(signedVolume(boss) - (10000 + 4.02 * area)) < 0.01);
+  const slot = apply(plate(), new Brush(new THREE.BoxGeometry(6, 5, 12).translate(3, 2, 0)), SUBTRACTION);
+  assert.ok(Math.abs(signedVolume(slot) - 9700) < 0.01);
+  const first = apply(plate(), cylinder(-10, 0, 12), SUBTRACTION);
+  const second = apply(first, cylinder(10, 0, 12), SUBTRACTION);
+  for (const [axis, position] of [['z', 0], ['y', 1.3], ['z', -1.7]]) {
+    const cut = cutPlaneGeometry(second, { axis, position, keepSide: 'negative', discardCoplanarFaces: true });
+    const result = repairMeshGeometry(stlRoundTrip(cut.geometry), { planarize: false, preserveWinding: true });
+    assertClosed(stlRoundTrip(result.geometry));
+    if (axis === 'z') assert.ok(Math.abs(signedVolume(cut.geometry) - (5 + position) * (1000 - 2 * area)) < 0.01);
+  }
+});
+
 test('cutPlaneGeometry can discard coplanar source faces for split exports', () => {
   const box = new THREE.BoxGeometry(10, 8, 6).toNonIndexed();
   const sheet = new THREE.BufferGeometry();
@@ -322,6 +437,13 @@ test('cutPlaneGeometry returns null when the kept side is empty', () => {
   assert.equal(result, null);
 });
 
+test('a branched or open rim is not exported as a closed half', () => {
+  const plane = new THREE.PlaneGeometry(30, 40);
+  const options = { axis: 'x', position: 0 };
+  assert.equal(cutPlaneGeometry(plane, options), null);
+  assert.ok(cutPlaneGeometry(plane, { ...options, cap: false }));
+});
+
 test('removeMiddleSectionGeometry removes a centered section and closes the gap', () => {
   const geometry = new THREE.BoxGeometry(10, 8, 6).toNonIndexed();
   const result = removeMiddleSectionGeometry(geometry, {
@@ -338,10 +460,16 @@ test('removeMiddleSectionGeometry removes a centered section and closes the gap'
   assert.ok(Math.abs(output.boundingBox.max.x - 3) < 1e-6);
   assert.equal(Math.round(output.boundingBox.max.x - output.boundingBox.min.x), 8);
   assert.ok(result.report.removedTriangles > 0);
+  const stl = stlRoundTrip(output);
+  assert.equal(collectConnectedComponents(stl).length, 1);
+  assert.equal(countTrianglesOnAxisPlane(stl, 'x', -1), 0);
+  assertClosed(stl);
 });
 
-test('removeMiddleSectionGeometry caps non-matching cut profiles before closing the gap', () => {
-  const geometry = new THREE.CylinderGeometry(2, 4, 10, 32).toNonIndexed();
+test('Shorten joins a taper and caps only the exposed shoulder, not the overlap', () => {
+  // Weld the original cylinder's 0/2pi seam before the exact STL edge check.
+  const geometry = repairMeshGeometry(new THREE.CylinderGeometry(2, 4, 10, 32), { planarize: false }).geometry;
+  assertClosed(stlRoundTrip(geometry));
   const result = removeMiddleSectionGeometry(geometry, {
     axis: 'y',
     start: -1,
@@ -350,8 +478,45 @@ test('removeMiddleSectionGeometry caps non-matching cut profiles before closing 
 
   assert.ok(result);
   assert.ok(result.report.negativeCapTriangles > 0);
-  assert.ok(result.report.positiveCapTriangles > 0);
-  assert.equal(countOpenEdgesByPosition(result.geometry), 0);
+  assert.equal(result.report.positiveCapTriangles, 0);
+  const stl = stlRoundTrip(result.geometry);
+  assert.equal(collectConnectedComponents(stl).length, 1);
+  assertClosed(stl);
+});
+
+test('offset middle cuts weld both rims of a hollow box without an internal partition', () => {
+  const hollow = hollowGeometry(new THREE.BoxGeometry(10, 8, 6), 1).geometry;
+  for (const axis of ['x', 'y', 'z']) {
+    const cut = removeMiddleSectionGeometry(hollow, { axis, start: -0.75, end: 1.25 });
+    const stl = stlRoundTrip(cut.geometry);
+    assert.equal(countTrianglesOnAxisPlane(stl, axis, -0.75), 0);
+    assertClosed(stl);
+    assert.equal(collectConnectedComponents(stl).length, 2);
+  }
+});
+
+test('four successive cuts of the hollow example leave one body with 2 mm walls', () => {
+  const box = new THREE.BoxGeometry(80, 55, 25).translate(0, 0, 12.5);
+  let mesh = hollowGeometry(box, 2).geometry;
+  for (const [axis, start, end] of [['x', -20, 20], ['x', -30, -10], ['y', -5, 10], ['z', 6, 11]]) {
+    const cut = removeMiddleSectionGeometry(mesh, { axis, start, end });
+    const { geometry, report } = repairMeshGeometry(cut.geometry, { planarize: false, preserveWinding: true });
+    assert.equal(report.boundaryEdges + report.nonManifoldEdges, 0);
+    mesh = stlRoundTrip(geometry);
+    assertClosed(mesh);
+    assert.equal(collectConnectedComponents(mesh, undefined, true).length, 1);
+  }
+  assert.ok(Math.abs(signedVolume(mesh) - (20 * 40 * 20 - 16 * 36 * 16)) < 0.001);
+});
+
+test('Shorten splits intersecting rim edges on both sides of a slanted solid', () => {
+  const mesh = new THREE.BoxGeometry(10, 8, 6).toNonIndexed();
+  mesh.applyMatrix4(new THREE.Matrix4().makeShear(0, 0, 0, 0, 0.5, 0.5));
+  const result = removeMiddleSectionGeometry(mesh, { axis: 'z', start: -1, end: 1 });
+  const stl = stlRoundTrip(result.geometry);
+  assertClosed(stl);
+  assert.equal(collectConnectedComponents(stl).length, 1);
+  assert.ok(Math.abs(signedVolume(stl) - 320) < 1e-4);
 });
 
 test('removeMiddleSectionGeometry returns null when one side would be empty', () => {
@@ -385,6 +550,37 @@ test('hollowGeometry rejects invalid wall thickness', () => {
   const geometry = new THREE.BoxGeometry(10, 8, 6).toNonIndexed();
   assert.throws(() => hollowGeometry(geometry, 0), /greater than 0/);
   assert.throws(() => hollowGeometry(geometry, -1), /greater than 0/);
+});
+
+test('normal Repair preserves cavity winding, including after STL reload', () => {
+  const hollow = hollowGeometry(new THREE.BoxGeometry(10, 8, 6), 1).geometry;
+  const result = repairMeshGeometry(stlRoundTrip(hollow));
+  const stl = stlRoundTrip(result.geometry);
+  assertClosed(stl);
+  assert.ok(Math.abs(signedVolume(stl) - 288) < 1e-5);
+  assert.equal(result.report.flippedTriangles, 0);
+});
+
+test('body selection includes an inverted interior shell but not a solid inside it', () => {
+  const hollow = hollowGeometry(new THREE.BoxGeometry(10, 8, 6), 1).geometry;
+  const island = new THREE.BoxGeometry(1, 1, 1);
+  const mesh = combineGeometries([hollow, island]);
+  const repaired = stlRoundTrip(repairMeshGeometry(mesh).geometry);
+  assert.equal(collectConnectedComponents(repaired).length, 3);
+  const bodies = collectConnectedComponents(repaired, undefined, true);
+  assert.deepEqual(bodies.map((body) => body.triangles.length), [24, 12]);
+  assert.ok(Math.abs(signedVolume(repaired) - 289) < 1e-5);
+  const box = extractTrianglesFromGeometry(repaired, bodies[0].triangles);
+  const cut = removeMiddleSectionGeometry(box, { axis: 'x', start: -1, end: 1 });
+  assertClosed(stlRoundTrip(cut.geometry));
+  assert.ok(Math.abs(signedVolume(cut.geometry) - 240) < 1e-5);
+});
+
+test('Repair handles 152960 triangles without expanding an array onto the call stack', () => {
+  const mesh = new THREE.SphereGeometry(40, 320, 240).toNonIndexed();
+  const result = repairMeshGeometry(mesh);
+  assert.equal(result.report.trianglesAfter, 152960);
+  assert.equal(result.report.boundaryEdges, 0);
 });
 
 test('hollowGeometry closes open boundary edges with side walls', () => {
