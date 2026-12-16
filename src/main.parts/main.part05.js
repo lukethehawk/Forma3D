@@ -562,6 +562,19 @@ ui.selectionMode.addEventListener('change', () => {
     : 'Modalita faccia: clicca una superficie del modello.'));
 });
 ui.applyTransform.addEventListener('click', transformCurrentModel);
+ui.numericMode.addEventListener('click', () => setTransformMode(false));
+ui.pointsMode.addEventListener('click', () => setTransformMode(true));
+ui.pointReset.addEventListener('click', () => {
+  resetPointMove();
+  updatePointMove();
+  setStatus(ui.pointStep.textContent);
+});
+for (const lock of ui.pointLocks) {
+  lock.addEventListener('change', () => {
+    updatePointMove();
+    setStatus(ui.pointStep.textContent);
+  });
+}
 ui.alignFaceGround.addEventListener('click', placeTransformTargetOnBed);
 ui.rotateFaceDown.addEventListener('click', () => rotateSelectedFaceDown(false));
 ui.centerOrigin.addEventListener('click', centerTransformTargetOnOrigin);
@@ -958,13 +971,14 @@ canvas.addEventListener('pointerup', (event) => {
       setSelectionMode('face', { clear: false, refresh: false });
       selectAt(event.clientX, event.clientY, 'face');
     } else if (activeTool === 'transform') {
-      selectTransformReferenceAt(event.clientX, event.clientY);
+      if (pointMove) selectMovePoint(event.clientX, event.clientY);
+      else selectTransformReferenceAt(event.clientX, event.clientY);
     }
     else selectAt(event.clientX, event.clientY);
   }
 });
 canvas.addEventListener('dblclick', (event) => {
-  if (appBusy || !['select', 'transform'].includes(activeTool)) return;
+  if (appBusy || pointMove || !['select', 'transform'].includes(activeTool)) return;
   event.preventDefault();
   if (activeTool === 'transform') transformFaceReference = null;
   setSelectionMode('object', { clear: false, refresh: false });
@@ -973,9 +987,19 @@ canvas.addEventListener('dblclick', (event) => {
 canvas.addEventListener('pointermove', (event) => {
   if (appBusy) return;
   if (updatePushPullHandleDrag(event)) return;
+  if (pointMove) {
+    if (!event.buttons) previewMovePoint(event.clientX, event.clientY);
+    return;
+  }
   updateSnapIndicator(event.clientX, event.clientY);
   previewMeasurement(event.clientX, event.clientY);
   previewSketch(event.clientX, event.clientY);
+});
+canvas.addEventListener('pointerleave', () => {
+  if (!pointMove) return;
+  clearSnapIndicator();
+  pointMove.hover = null;
+  updatePointMove();
 });
 canvas.addEventListener('pointercancel', () => {
   cancelPushPullHandleDrag();
@@ -1000,6 +1024,11 @@ window.addEventListener('keydown', (event) => {
   }
   if (event.key === 'Escape' && cancelPushPullHandleDrag()) {
     event.preventDefault();
+    return;
+  }
+  if (pointMove?.start && ['Escape', 'Delete', 'Backspace'].includes(event.key)) {
+    event.preventDefault();
+    ui.pointReset.click();
     return;
   }
   if (event.target === ui.measureValue && activeTool === 'line') return;
@@ -1053,6 +1082,7 @@ window.addEventListener('keydown', (event) => {
 });
 
 new ResizeObserver(resize).observe(viewport);
+resize();
 createExample();
 updateInspector();
 applyLanguage(localStorage.getItem('forma3d-language') ?? 'en');

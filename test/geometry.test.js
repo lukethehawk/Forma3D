@@ -18,6 +18,7 @@ import {
   findCoplanarRegion,
   hollowGeometry,
   modelComplexityInfo,
+  pointMoveDelta,
   pushPullGeometry,
   regionHasCoplanarSupport,
   regionHasOpenBoundary,
@@ -190,6 +191,24 @@ test('face selection tolerates STL noise but does not cross a corner or a real c
   assert.deepEqual(findCoplanarRegion(geometry, 0).triangles, [0, 1]);
   assert.deepEqual(findCoplanarRegion(geometry, 1).triangles.sort(), [0, 1]);
   assert.deepEqual(findCoplanarRegion(geometry, 0, 0.995, 0.0001).triangles, [0]);
+});
+
+test('a noisy thin STL triangle selects the same face as its wider neighbours (#3)', () => {
+  const raw = new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute([
+    0, 0, 0, 40, 0, 0, 0, 0.2, 0.0002,
+    0, 0.2, 0.0002, 40, 0, 0, 40, 20, 0,
+    0, 0.2, 0.0002, 40, 20, 0, 0, 20, 0,
+    40, 0, 0, 60, 0, 0.1, 40, 20, 0,
+  ], 3));
+  const geometry = stlRoundTrip(raw);
+  for (const seed of [0, 1, 2]) {
+    const region = findCoplanarRegion(geometry, seed);
+    assert.deepEqual(region.triangles.sort(), [0, 1, 2]);
+    assert.ok(region.normal.z > 0.99999999);
+    const moved = pushPullGeometry(geometry, region, 3);
+    assert.ok(Math.abs(moved.attributes.position.getZ(8) - 3) < 1e-5);
+    assert.ok(Math.abs(moved.attributes.position.getZ(10) - 0.1) < 1e-5);
+  }
 });
 
 test('pushPullGeometry moves a planar cap and stretches the solid', () => {
@@ -734,6 +753,31 @@ test('collectDisplaySnapPoints exposes visible edge vertices, midpoints and face
   assert.equal(targets.filter((target) => target.kind === 'vertice').length, 8);
   assert.equal(targets.filter((target) => target.kind === 'punto medio').length, 12);
   assert.equal(targets.filter((target) => target.kind === 'centro faccia').length, 6);
+});
+
+test('point moves respect locks and never mutate the snap points', () => {
+  const start = new THREE.Vector3(10, -5, 3);
+  const end = new THREE.Vector3(-3, 5, 9);
+  assert.deepEqual(pointMoveDelta(start, end).toArray(), [-13, 10, 6]);
+  assert.deepEqual(pointMoveDelta(start, end, ['x', 'z']).toArray(), [0, 10, 0]);
+  assert.equal(pointMoveDelta(start, end, ['x', 'y', 'z']).length(), 0);
+  assert.deepEqual(start.toArray(), [10, -5, 3]);
+  assert.deepEqual(end.toArray(), [-3, 5, 9]);
+});
+
+test('point moves snap to each body separately on a shared plane', () => {
+  const box = new THREE.BoxGeometry(10, 8, 6).toNonIndexed();
+  const geometry = combineGeometries([box, box.clone().translate(30, 0, 0)]);
+  const bodies = collectConnectedComponents(geometry);
+  const targets = collectDisplaySnapPoints(geometry, 80, undefined, bodies);
+  const top = targets.filter(t => t.kind === 'centro faccia' && t.point.z === 3);
+  assert.deepEqual(top.map(t => t.point.x).sort(), [0, 30]);
+  const delta = pointMoveDelta(top[0].point, top[1].point);
+  const result = transformTrianglesInGeometry(geometry, bodies[0].triangles, new THREE.Matrix4().makeTranslation(delta));
+  const first = extractTrianglesFromGeometry(result, bodies[0].triangles);
+  const second = extractTrianglesFromGeometry(result, bodies[1].triangles);
+  assert.equal(first.boundingBox.min.x, 25);
+  assert.equal(second.boundingBox.min.x, 25);
 });
 
 test('repairMeshGeometry welds coincident vertices and removes invalid triangles', () => {

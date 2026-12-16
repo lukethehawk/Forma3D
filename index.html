@@ -366,11 +366,7 @@
           <button data-view="front">FRONTE</button>
           <button data-view="iso">3D</button>
         </div>
-        <div class="axis-labels" aria-hidden="true">
-          <span class="axis x">X</span>
-          <span class="axis y">Y</span>
-          <span class="axis z">Z</span>
-        </div>
+        <canvas id="axis-compass" width="216" height="216" aria-hidden="true"></canvas>
       </section>
 
       <aside id="inspector" class="inspector">
@@ -1147,6 +1143,25 @@
         </div>
 
         <form id="transform-form" class="tool-form primitive-form" hidden>
+          <div class="transform-modes">
+            <button type="button" id="transform-numeric" aria-pressed="true">Valori</button>
+            <button type="button" id="transform-points" aria-pressed="false">Punto a punto</button>
+          </div>
+          <div id="point-move" hidden>
+            <div class="hole-readout">
+              <span>Spostamento</span>
+              <strong id="point-step"></strong>
+              <output id="point-delta"></output>
+            </div>
+            <strong>Blocca assi</strong>
+            <div class="point-locks">
+              <label class="axis-x"><input type="checkbox" value="x" /> X</label>
+              <label class="axis-y"><input type="checkbox" value="y" /> Y</label>
+              <label class="axis-z"><input type="checkbox" value="z" /> Z</label>
+            </div>
+            <button id="point-reset" type="button" class="secondary-button">Ricomincia</button>
+          </div>
+          <div id="numeric-transform">
           <div class="hole-readout">
             <span>Corpo selezionato</span>
             <strong>Trasforma il corpo corrente</strong>
@@ -1209,6 +1224,7 @@
           </div>
           <button id="scale-to-max" type="button" class="secondary-button">Scala alla dimensione</button>
           <small>La preview wireframe si aggiorna in tempo reale. Dopo Applica i valori tornano a zero/scala 1.</small>
+          </div>
           <button id="apply-transform" type="button" class="action-button">Applica trasformazione</button>
         </form>
 

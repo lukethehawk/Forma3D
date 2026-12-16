@@ -27,6 +27,16 @@
 
 ## English
 
+### 0.2.1 - Point to point
+
+- In **Transform (G) > Point to point**, select a body, then pick a source
+  on it and a destination. Snap to vertices, edge midpoints or face centers,
+  including on other bodies. Check an axis to keep that coordinate fixed.
+- The orange outline previews the translation. Click again to change the
+  destination, press Esc to reset the points, or apply to create one undo step.
+  The XYZ compass follows the camera. Numeric transforms remain available.
+- Planar selection is less sensitive to tiny STL errors on thin triangles.
+
 ### 0.2.0 - Geometry and history
 
 - Booleans use constrained triangulation. Plane cuts preserve multiple holes;
@@ -314,6 +324,19 @@ usually handle them, but this is not always the same as a perfect CSG union.
 <a id="italiano"></a>
 
 ## Italiano
+
+### 0.2.1 - Punto a punto
+
+- In **Trasforma (G) > Punto a punto**, seleziona un corpo, poi scegli la
+  partenza su quel corpo e la destinazione. Puoi agganciarti a vertici,
+  punti medi degli spigoli e centri faccia anche su altri corpi. Spunta un
+  asse per mantenere invariata la sua coordinata.
+- Il contorno arancione mostra lo spostamento. Clicca di nuovo per cambiare
+  destinazione, premi Esc per azzerare i punti o applica per confermare in un
+  solo passo annullabile. La bussola XYZ segue la camera. La modalita
+  **Valori** mantiene le trasformazioni numeriche.
+- La selezione delle facce piane tollera meglio i piccoli errori degli STL
+  sui triangoli sottili.
 
 ### 0.2.0 - Geometria e cronologia
 

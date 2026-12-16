@@ -535,10 +535,10 @@ function setModelGeometry(geometry, recordHistory = true, options = {}) {
   model = new THREE.Mesh(geometry, modelMaterial);
   scene.add(model);
   ui.fileName.textContent = currentFileName;
-  snapPoints = collectDisplaySnapPoints(model.geometry, MODEL_EDGE_ANGLE);
   currentModelInfo = modelComplexityInfo({ size: currentModelInfo?.fileSizeBytes ?? 0 }, model.geometry);
   renderFileInfo();
   refreshObjectItems();
+  snapPoints = collectDisplaySnapPoints(model.geometry, MODEL_EDGE_ANGLE, undefined, objectItems);
   updateEdges();
   updateModelActions();
   if (preserveSketch && (sketchEdges.length || sketchFaces.length || sketchPoints.length)) {
@@ -961,8 +961,152 @@ function transformedGeometryFromInputs() {
   };
 }
 
+function resetPointMove() {
+  clearSnapIndicator();
+  clearTransformPreview();
+  pointMove = { start: null, end: null, hover: null, targets: null };
+  requestRender();
+}
+
+function setTransformMode(usePoints, leavingTool = false) {
+  if (Boolean(pointMove) === usePoints) return;
+  resetPointMove();
+  if (!usePoints) pointMove = null;
+  ui.numericMode.setAttribute('aria-pressed', String(!usePoints));
+  ui.pointsMode.setAttribute('aria-pressed', String(usePoints));
+  ui.numericTransform.hidden = usePoints;
+  ui.pointMove.hidden = !usePoints;
+  for (const lock of ui.pointLocks) lock.checked = false;
+  if (leavingTool) return;
+  canvas.style.cursor = usePoints ? 'crosshair' : 'default';
+  updateInspector();
+  updateTransformQuickActions();
+  drawTransformPreview();
+  setStatus(ui.hint.textContent);
+}
+
+function pickMovePoint(x, y) {
+  if (pointMove.start) return pickWorkPoint(x, y, { snapGrid: false });
+  if (selected?.type !== 'object') return null;
+  if (!pointMove.targets) {
+    if (selected.triangles.length === triangleCount(model.geometry)) {
+      pointMove.targets = snapPoints;
+    } else {
+      const body = extractTrianglesFromGeometry(model.geometry, selected.triangles);
+      pointMove.targets = collectDisplaySnapPoints(body, MODEL_EDGE_ANGLE);
+      body.dispose();
+    }
+  }
+  const snap = findScreenSnapPoint(x, y, pointMove.targets);
+  if (snap) return { point: snap.point, snapKind: snap.kind };
+  const hit = raycastModel(x, y);
+  return hit && selected.triangles.includes(hit.faceIndex)
+    ? { point: hit.point, snapKind: 'superficie' }
+    : null;
+}
+
+function selectMovePoint(x, y) {
+  if (selected?.type !== 'object') {
+    selectObjectAt(x, y);
+    return;
+  }
+  const pick = pickMovePoint(x, y);
+  if (!pick) {
+    if (!pointMove.start) selectObjectAt(x, y);
+    return;
+  }
+  clearSnapIndicator();
+  if (!pointMove.start) {
+    pointMove.start = pick.point;
+    createPointMovePreview();
+  } else {
+    pointMove.end = pick.point;
+  }
+  pointMove.hover = null;
+  updatePointMove();
+  setStatus(ui.pointStep.textContent);
+}
+
+function previewMovePoint(x, y) {
+  if (pointMove.end) return;
+  const pick = pickMovePoint(x, y);
+  drawSnapIndicator(pick);
+  if (pointMove.start) {
+    pointMove.hover = pick?.point;
+    updatePointMove();
+  }
+}
+
+function createPointMovePreview() {
+  // Build once per source. Moving the pointer only translates the outline.
+  const { start } = pointMove;
+  let outline;
+  if (selected.triangles.length <= MAX_EDGE_TRIANGLES) {
+    const body = extractTrianglesFromGeometry(model.geometry, selected.triangles);
+    const edges = createDisplayEdgesGeometry(body, MODEL_EDGE_ANGLE);
+    body.dispose();
+    if (edges.getAttribute('position').count) {
+      outline = new THREE.LineSegments(edges, new THREE.LineBasicMaterial({ color: 0xe46f2b }));
+    } else {
+      edges.dispose();
+    }
+  }
+  if (!outline) {
+    outline = new THREE.Box3Helper(selectionBoxFromTriangles(model.geometry, selected.triangles), 0xe46f2b);
+  }
+  outline.material.depthTest = false;
+  outline.material.depthWrite = false;
+  outline.material.transparent = true;
+  outline.renderOrder = 6;
+  const ghost = new THREE.Group();
+  ghost.add(outline);
+  const line = new THREE.Line(
+    new THREE.BufferGeometry().setFromPoints([start, start]),
+    new THREE.LineBasicMaterial({ color: 0x1679b8, depthTest: false, depthWrite: false, transparent: true }),
+  );
+  line.frustumCulled = false;
+  line.renderOrder = 7;
+  const marker = createPointMarker(start, 0xe46f2b);
+  transformPreview = new THREE.Group();
+  transformPreview.add(ghost, line, marker, createPointMarker(start, 0x1679b8));
+  addTransientOverlay(transformPreview, 'transform-preview');
+  pointMove.preview = { ghost, line, marker };
+}
+
+function updatePointMove() {
+  const { start, end, hover, preview } = pointMove;
+  const target = end ?? hover;
+  const locks = ui.pointLocks.filter(lock => lock.checked).map(lock => lock.value);
+  const delta = target && pointMoveDelta(start, target, locks);
+  const moved = delta && delta.lengthSq() > 1e-12;
+  const step = selected?.type !== 'object' ? 'Seleziona il corpo da spostare.'
+    : !start ? 'Scegli il punto di partenza sul corpo.'
+    : !end ? 'Scegli il punto di arrivo.'
+    : moved ? 'Conferma o cambia il punto di arrivo.'
+    : 'Spostamento nullo. Cambia punto o sblocca un asse.';
+  ui.hint.textContent = ui.pointStep.textContent = t(step);
+  ui.panelDescription.textContent = t('Sposta un corpo tra due punti senza ruotarlo.');
+  ui.pointReset.disabled = !start;
+  ui.applyTransform.disabled = !end || !moved;
+  ui.pointDelta.textContent = delta
+    ? ['x', 'y', 'z'].map(axis => axis.toUpperCase() + ' ' + formatMillimeters(delta[axis], true)).join('\n')
+    : '';
+  if (!preview) return;
+  const { ghost, line, marker } = preview;
+  ghost.visible = line.visible = marker.visible = Boolean(moved);
+  if (moved) {
+    ghost.position.copy(delta);
+    marker.position.copy(start).add(delta);
+    const position = line.geometry.getAttribute('position');
+    position.setXYZ(1, marker.position.x, marker.position.y, marker.position.z);
+    position.needsUpdate = true;
+  }
+  requestRender();
+  return delta;
+}
+
 function drawTransformPreview() {
-  if (activeTool !== 'transform') return;
+  if (activeTool !== 'transform' || pointMove) return;
   clearTransformPreview();
   const transformed = transformedGeometryFromInputs();
   if (!transformed) return;
@@ -975,6 +1119,15 @@ function drawTransformPreview() {
 }
 
 function transformCurrentModel() {
+  if (pointMove) {
+    const delta = updatePointMove();
+    if (ui.applyTransform.disabled) return;
+    applyMatrixToTransformTarget(
+      new THREE.Matrix4().makeTranslation(delta.x, delta.y, delta.z),
+      'Punto a punto', ui.pointDelta.textContent.replaceAll('\n', ', '), 'Corpo spostato da punto a punto.',
+    );
+    return;
+  }
   if (!model) {
     setStatus('Apri o crea un modello prima di trasformarlo.');
     return;
@@ -1031,6 +1184,7 @@ function updateTransformQuickActions() {
   ui.rotateFaceDown.disabled = !hasFaceReference;
   ui.centerOrigin.disabled = !hasTarget;
   ui.scaleToMax.disabled = !hasTarget;
+  if (pointMove) updatePointMove();
 }
 
 function selectTransformReferenceAt(clientX, clientY) {
@@ -1468,6 +1622,7 @@ function updateInspector() {
   ui.sketchForm.hidden = activeTool !== 'line';
   ui.measurePanel.hidden = activeTool !== 'measure';
   ui.transformForm.hidden = activeTool !== 'transform';
+  if (pointMove) updatePointMove();
   document.querySelector('#selection-info').hidden = ['hole', 'measure', 'movehole', 'box', 'cylinder', 'cone', 'pyramid', 'gear', 'plane', 'joint', 'cut', 'shorten', 'split', 'hollow', 'text', 'line', 'transform'].includes(activeTool);
   ui.inspector.classList.toggle(
     'open',
@@ -1498,6 +1653,7 @@ function setTool(tool) {
   if (activeTool === 'text' && tool !== 'text') clearTextPlacement();
   if (activeTool === 'line' && tool !== 'line') clearSketchCurrentLine();
   if (activeTool === 'transform' && tool !== 'transform') {
+    setTransformMode(false, true);
     clearTransformPreview();
     transformFaceReference = null;
   }
@@ -1694,7 +1850,9 @@ function findScreenSnapPoint(clientX, clientY, targets, maxPixelDistance = 14) {
     const dx = x - clientX;
     const dy = y - clientY;
     const distanceSq = dx * dx + dy * dy;
-    if (distanceSq >= bestDistanceSq) continue;
+    if (distanceSq > bestDistanceSq) continue;
+    if (best && Math.abs(distanceSq - bestDistanceSq) < 1e-8
+      && camera.position.distanceToSquared(snapPointCandidate) >= camera.position.distanceToSquared(best.point)) continue;
 
     bestDistanceSq = distanceSq;
     best = {
