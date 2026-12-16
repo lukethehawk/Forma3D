@@ -1,6 +1,6 @@
 # Development Diary - Forma3D
 
-Last updated: 2026-07-10
+Last updated: 2026-12-16
 
 This document is the technical memory of Forma3D. Read it together with
 `README.md` before making changes, especially when touching mesh logic, tool
@@ -9,7 +9,17 @@ state, selection, booleans, snapping or export.
 > Italian version / historical notes continue below after the English primary
 > section.
 
-## Current Operating Notes - 0.2.0
+## Current Operating Notes - 0.2.1
+
+- Transform uses a selected-body source and scene destination. The preview
+  reuses its outline, falling back to bounds for dense or smooth bodies.
+  Apply uses the existing single-snapshot transform. Face center snaps are
+  grouped by body when component analysis is available.
+- The XYZ compass projects world axes in camera space on demand.
+- Regression for #3: a noisy sliver can use a wider edge neighbour as a
+  plane reference. Tested on a binary STL fixture, not the original model.
+
+## Operating Notes - 0.2.0
 
 - `src/booleans.js` configures CDT clipping for all CSG operations.
 - `src/history.js` commits up to 30 mesh edits with their action, names, file
@@ -608,11 +618,22 @@ coplanar face centers, avoiding noisy STL triangulation diagonals.
 
 # Diario di sviluppo - Forma3D
 
-Ultimo aggiornamento: 2026-07-10
+Ultimo aggiornamento: 2026-12-16
 
 Questo file e' la memoria tecnica del progetto. Prima di fare nuove modifiche
 conviene leggerlo insieme a `README.md`, per ricordare perche certe scelte sono
 state fatte e dove intervenire senza rompere il flusso esistente.
+
+## Aggiornamento operativo 0.2.1
+
+- Trasforma punto a punto: partenza sul corpo selezionato, arrivo sulla
+  scena, blocchi X/Y/Z e un solo annullamento. L'anteprima riusa i bordi o
+  il riquadro di ingombro per corpi densi o privi di spigoli visibili.
+  I centri faccia sono distinti per corpo quando l'analisi e' disponibile.
+- La bussola proietta gli assi globali in base alla rotazione della camera.
+- Per la #3, un triangolo sottile puo usare il piano di un vicino piu largo
+  con uno spigolo comune. Verifica su STL binario sintetico, non sul file
+  originale della segnalazione.
 
 ## Aggiornamento operativo 0.2.0
 

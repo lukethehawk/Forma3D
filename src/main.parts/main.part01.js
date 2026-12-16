@@ -8,6 +8,7 @@ import { FontLoader } from 'three/addons/loaders/FontLoader.js';
 import { ADDITION, Brush, SUBTRACTION } from 'three-bvh-csg';
 import { createBooleanEvaluator } from './booleans.js';
 import { createHistory, namesAfterRemoval } from './history.js';
+import { createCompass } from './compass.js';
 import helvetikerRegularUrl from 'three/examples/fonts/helvetiker_regular.typeface.json?url';
 import helvetikerBoldUrl from 'three/examples/fonts/helvetiker_bold.typeface.json?url';
 import optimerRegularUrl from 'three/examples/fonts/optimer_regular.typeface.json?url';
@@ -22,6 +23,7 @@ import droidMonoRegularUrl from 'three/examples/fonts/droid/droid_sans_mono_regu
 import {
   collectConnectedComponents,
   collectDisplaySnapPoints,
+  pointMoveDelta,
   combineGeometries,
   cutPlaneGeometry,
   createDisplayEdgesGeometry,
@@ -63,6 +65,7 @@ import {
 import { formatDecimal, parseDecimal } from './number-format.js';
 
 const canvas = document.querySelector('#canvas');
+const drawCompass = createCompass(document.querySelector('#axis-compass'));
 const viewport = document.querySelector('#viewport');
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0xdceaf3);
@@ -199,6 +202,7 @@ let splitPreview = null;
 let textPlacement = null;
 let textPreview = null;
 let transformPreview = null;
+let pointMove = null;
 let sketchPoints = [];
 let sketchEdges = [];
 let sketchFaces = [];
@@ -497,6 +501,14 @@ const ui = {
   applySketch: document.querySelector('#apply-sketch'),
   newSketchLine: document.querySelector('#new-sketch-line'),
   transformForm: document.querySelector('#transform-form'),
+  numericMode: document.querySelector('#transform-numeric'),
+  pointsMode: document.querySelector('#transform-points'),
+  numericTransform: document.querySelector('#numeric-transform'),
+  pointMove: document.querySelector('#point-move'),
+  pointStep: document.querySelector('#point-step'),
+  pointDelta: document.querySelector('#point-delta'),
+  pointLocks: [...document.querySelectorAll('.point-locks input')],
+  pointReset: document.querySelector('#point-reset'),
   transformTranslateInputs: [
     document.querySelector('#transform-x'),
     document.querySelector('#transform-y'),
@@ -1217,6 +1229,17 @@ const staticTranslations = {
     'Trasforma la mesh corrente': 'Transform the current mesh',
     'Le modifiche vengono applicate ai vertici, quindi restano compatibili con STL e booleane successive.': 'Changes are applied to vertices, so they remain compatible with STL and later booleans.',
     'Corpo selezionato': 'Selected body',
+    Valori: 'Numeric',
+    'Punto a punto': 'Point to point',
+    Spostamento: 'Displacement',
+    'Blocca assi': 'Lock axes',
+    'Seleziona il corpo da spostare.': 'Select the body to move.',
+    'Scegli il punto di partenza sul corpo.': 'Pick a starting point on the body.',
+    'Scegli il punto di arrivo.': 'Pick a destination.',
+    'Spostamento nullo. Cambia punto o sblocca un asse.': 'No movement. Pick another point or unlock an axis.',
+    'Conferma o cambia il punto di arrivo.': 'Apply or pick another destination.',
+    'Sposta un corpo tra due punti senza ruotarlo.': 'Move a body between two points without rotating it.',
+    'Corpo spostato da punto a punto.': 'Body moved point to point.',
     'Trasforma il corpo corrente': 'Transform the current body',
     'Doppio click su un corpo, poi sposta, ruota o scala solo quella parte.': 'Double-click a body, then move, rotate or scale only that part.',
     'Sposta X': 'Move X',
@@ -1459,6 +1482,7 @@ function renderFrame() {
   renderRequested = false;
   const cameraChanged = controls.update();
   renderer.render(scene, camera);
+  drawCompass(camera.quaternion);
   if (cameraChanged) requestRender();
 }
 
@@ -1551,6 +1575,7 @@ function createExample() {
 }
 
 function clearSelection() {
+  if (pointMove) resetPointMove();
   clearPushPullHandle();
   selected = null;
   if (highlight) {

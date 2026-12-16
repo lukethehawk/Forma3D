@@ -844,6 +844,43 @@ function triangleKeys(geometry, triangleIndex, tolerance) {
   );
 }
 
+// A tiny height error on a sliver can tilt its plane enough to reject an
+// entire flat face. Only borrow a better-conditioned direct neighbour's
+// plane if the seed itself fits that plane, without walking around a curve.
+function faceReferencePlane(geometry, seed, normalTolerance, distanceTolerance) {
+  const corners = [0, 1, 2].map(i => vertexAt(geometry, seed, i));
+  const normal = triangleNormal(geometry, seed);
+  const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(normal, corners[0]);
+  const [a, b, c] = corners;
+  const longestSq = Math.max(a.distanceToSquared(b), b.distanceToSquared(c), c.distanceToSquared(a));
+  const area = new THREE.Triangle(a, b, c).getArea();
+  if (!area || 2 * area > 0.05 * longestSq) return plane;
+
+  let bestHeightSq = 4 * area * area / longestSq;
+  const triangle = new THREE.Triangle();
+  const candidate = new THREE.Plane();
+  const total = triangleCount(geometry);
+  for (let i = 0; i < total; i++) {
+    if (i === seed) continue;
+    const { a, b, c } = triangle;
+    vertexAt(geometry, i, 0, a);
+    vertexAt(geometry, i, 1, b);
+    vertexAt(geometry, i, 2, c);
+    const shared = corners.filter(p => p.equals(a) || p.equals(b) || p.equals(c));
+    if (shared.length !== 2) continue;
+    triangle.getPlane(candidate);
+    if (candidate.normal.dot(normal) < Math.max(normalTolerance, 0.99999)) continue;
+    if (corners.some(p => Math.abs(candidate.distanceToPoint(p)) > distanceTolerance)) continue;
+    const longestSq = Math.max(a.distanceToSquared(b), b.distanceToSquared(c), c.distanceToSquared(a));
+    const heightSq = (2 * triangle.getArea()) ** 2 / longestSq;
+    if (heightSq > bestHeightSq) {
+      plane.copy(candidate);
+      bestHeightSq = heightSq;
+    }
+  }
+  return plane;
+}
+
 export function findCoplanarRegion(
   geometry,
   seedTriangle,
@@ -852,9 +889,8 @@ export function findCoplanarRegion(
 ) {
   const position = geometry.getAttribute('position');
   const triangleCount = (geometry.getIndex()?.count ?? position.count) / 3;
-  const seedNormal = triangleNormal(geometry, seedTriangle);
-  const seedPoint = vertexAt(geometry, seedTriangle, 0);
-  const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(seedNormal, seedPoint);
+  const plane = faceReferencePlane(geometry, seedTriangle, normalTolerance, distanceTolerance);
+  const seedNormal = plane.normal;
   const candidates = new Map();
 
   for (let triangle = 0; triangle < triangleCount; triangle += 1) {
@@ -1772,17 +1808,23 @@ function planeKeyFromTriangle(geometry, triangle, tolerance) {
   ].join(':');
 }
 
-function collectCoplanarPlaneCenters(geometry, tolerance = DEFAULT_TOLERANCE) {
+function collectCoplanarPlaneCenters(geometry, tolerance = DEFAULT_TOLERANCE, bodies = []) {
   const position = geometry.getAttribute('position');
   if (!position) return [];
 
   const triangleTotal = triangleCount(geometry);
   const point = new THREE.Vector3();
   const planes = new Map();
+  // Two bodies resting on the same plane must not share a snap in empty space.
+  const bodyIds = bodies.length > 1 ? new Uint32Array(triangleTotal) : null;
+  if (bodyIds) bodies.forEach(({ triangles }, id) => {
+    for (const index of triangles) bodyIds[index] = id;
+  });
 
   for (let triangle = 0; triangle < triangleTotal; triangle += 1) {
-    const key = planeKeyFromTriangle(geometry, triangle, tolerance);
-    if (!key) continue;
+    const planeKey = planeKeyFromTriangle(geometry, triangle, tolerance);
+    if (!planeKey) continue;
+    const key = bodyIds ? bodyIds[triangle] + ':' + planeKey : planeKey;
     if (!planes.has(key)) {
       planes.set(key, {
         box: new THREE.Box3(),
@@ -1822,7 +1864,7 @@ export function createDisplayEdgesGeometry(geometry, angleDegrees = 80, toleranc
   return result;
 }
 
-export function collectDisplaySnapPoints(geometry, angleDegrees = 80, tolerance = DEFAULT_TOLERANCE) {
+export function collectDisplaySnapPoints(geometry, angleDegrees = 80, tolerance = DEFAULT_TOLERANCE, bodies = []) {
   const targets = [];
   const keySet = new Set();
 
@@ -1841,11 +1883,17 @@ export function collectDisplaySnapPoints(geometry, angleDegrees = 80, tolerance 
     addTarget(edge.b, 'vertice');
     addTarget(edge.a.clone().add(edge.b).multiplyScalar(0.5), 'punto medio');
   }
-  for (const center of collectCoplanarPlaneCenters(geometry, tolerance)) {
+  for (const center of collectCoplanarPlaneCenters(geometry, tolerance, bodies)) {
     addTarget(center, 'centro faccia');
   }
 
   return targets;
+}
+
+export function pointMoveDelta(start, end, lockedAxes = []) {
+  const delta = end.clone().sub(start);
+  for (const axis of lockedAxes) delta[axis] = 0;
+  return delta;
 }
 
 export function createRegionGeometry(geometry, triangleIndexes, offset = 0.03) {

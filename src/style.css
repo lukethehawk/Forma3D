@@ -419,6 +419,7 @@ button {
 #workspace {
   height: calc(100% - 92px);
   display: grid;
+  grid-template-rows: minmax(0, 1fr);
   grid-template-columns: 76px minmax(0, 1fr);
   position: relative;
 }
@@ -436,7 +437,7 @@ button {
 }
 
 .tool {
-  min-height: 64px;
+  min-height: clamp(35px, calc((100dvh - 132px) / 12), 64px);
   flex: 0 0 auto;
   display: flex;
   flex-direction: column;
@@ -551,6 +552,17 @@ button {
   margin-top: auto;
 }
 
+@media (max-height: 710px) {
+  .tool:not(.compact) {
+    gap: 1px;
+    padding-block: 0;
+  }
+  .tool:not(.compact) svg {
+    width: 21px;
+    height: 21px;
+  }
+}
+
 #viewport {
   min-width: 0;
   position: relative;
@@ -626,26 +638,20 @@ button {
   clip-path: polygon(0 30%, 100% 0, 100% 70%, 0 100%);
 }
 
-.axis-labels {
+#axis-compass {
   position: absolute;
-  right: 22px;
-  bottom: 22px;
-  display: flex;
-  gap: 8px;
-  font-size: 11px;
-  font-weight: 800;
+  right: 10px;
+  bottom: 10px;
+  width: 108px;
+  height: 108px;
+  pointer-events: none;
 }
 
-.axis.x {
-  color: #cc3737;
-}
-
-.axis.y {
-  color: #2e9a52;
-}
-
-.axis.z {
-  color: #2477bd;
+@media (min-width: 761px) {
+  #viewport:has(+ .inspector.open) #axis-compass {
+    right: auto;
+    left: 10px;
+  }
 }
 
 .objects-drawer,
@@ -1032,6 +1038,50 @@ button {
 .primitive-form {
   max-height: calc(100vh - 190px);
   overflow-y: auto;
+}
+
+.transform-modes, .point-locks {
+  display: flex;
+  border: 1px solid #b4c3cb;
+  border-radius: 5px;
+  overflow: hidden;
+  background: white;
+}
+
+.transform-modes button, .point-locks label {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 8px 3px;
+  background: transparent;
+  border: 0;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.transform-modes button[aria-pressed=true] {
+  background: var(--blue);
+  color: white;
+}
+
+#numeric-transform:not([hidden]), #point-move:not([hidden]) {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+#point-move {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+#point-delta {
+  white-space: pre-line;
+  line-height: 1.5;
 }
 
 .hole-readout {
@@ -1461,6 +1511,63 @@ button {
 }
 
 @media (max-width: 760px) {
+  .topbar {
+    padding: 0 6px;
+  }
+  .brand {
+    min-width: 0;
+  }
+  .statusbar {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+  }
+  .measurement input {
+    width: 76px;
+  }
+  .inspector.open:has(#transform-form:not([hidden]) #point-move:not([hidden])) {
+    top: 5px;
+    right: 5px;
+    width: calc(100% - 86px);
+    padding: 6px;
+    scrollbar-gutter: auto;
+    max-height: 36%;
+  }
+  .inspector:has(#transform-form:not([hidden]) #point-move:not([hidden])) :is(.inspector-heading, #panel-description, .hole-readout span) {
+    display: none;
+  }
+  #transform-form:has(#point-move:not([hidden])) {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    gap: 4px;
+  }
+  #point-move:not([hidden]) {
+    gap: 4px;
+    grid-template-columns: auto 1fr auto;
+    align-items: center;
+  }
+  #point-move > strong {
+    max-width: 43px;
+    font-size: 11px;
+  }
+  .point-locks label {
+    gap: 1px;
+    padding-inline: 1px;
+  }
+  .point-locks input {
+    margin: 1px;
+  }
+  #point-move .hole-readout {
+    grid-column: 1 / -1;
+    padding: 4px;
+  }
+  #point-delta {
+    white-space: normal;
+  }
+  #axis-compass {
+    bottom: 60px;
+    width: 78px;
+    height: 78px;
+  }
   .topbar-file,
   .button-icon,
   .view-cube,
@@ -1490,5 +1597,18 @@ button {
 
   .inspector {
     width: min(292px, calc(100% - 104px));
+  }
+}
+
+@media (max-width: 590px) {
+  .brand-wordmark {
+    display: none;
+  }
+  .file-actions {
+    gap: 3px;
+  }
+  .top-button {
+    padding: 7px 4px;
+    font-size: 12px;
   }
 }
